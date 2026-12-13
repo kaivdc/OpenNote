@@ -1,4 +1,5 @@
 #include "ClientImageCache.h"
+#include "PlatformPaths.h"
 
 #include "stb_image.h"
 
@@ -13,6 +14,8 @@
 
 namespace {
 constexpr std::size_t MaxTextureBytes = CardImage::MaxPixels * 4;
+// The Windows OpenGL 1.1 header does not define this OpenGL 1.2 texture mode.
+constexpr GLint ClampToEdge = 0x812F;
 
 std::size_t textureBytes(int width, int height) {
     return static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4;
@@ -79,7 +82,7 @@ const ClientImageCache::Image* ClientImageCache::find(const std::string& source)
 }
 
 std::string ClientImageCache::sourceFromDrop(const std::string& source, std::string& error) {
-    const std::filesystem::path path(source);
+    const auto path = pathFromUtf8(source);
     std::error_code statusError;
     if (!std::filesystem::is_regular_file(path, statusError)) {
         error = "Drop a local image file onto the card.";
@@ -99,7 +102,7 @@ std::string ClientImageCache::sourceFromDrop(const std::string& source, std::str
         return {};
     }
 
-    std::string extension = path.extension().string();
+    std::string extension = pathToUtf8(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
     return CardImage::embed(bytes, extension, error);
@@ -165,8 +168,8 @@ GLuint ClientImageCache::createTexture(const unsigned char* pixels, int width, i
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ClampToEdge);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, ClampToEdge);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     glPixelStorei(GL_UNPACK_ALIGNMENT, previousUnpackAlignment);

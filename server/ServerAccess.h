@@ -16,7 +16,7 @@ public:
     ServerAccess(AccessStore& store, std::mutex& state, unsigned sessionSeconds)
         : store_(store), state_(state), lifetime_(sessionSeconds) {}
 
-    bool authenticate(PacketTransport& transport, const std::string& address);
+    bool authenticate(int peer, PacketTransport& transport, const std::string& address);
     LoginSession session(int socket);
     void forget(int socket);
 

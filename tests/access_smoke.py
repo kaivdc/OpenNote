@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from release_smoke import HEADER, receive, request, unused_port, wait_status
+from server_process import request_stop, start_server
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,7 +58,7 @@ def configuration(root, certificate, **overrides):
 @contextmanager
 def server(binary, config, label):
     with config.with_name(label + ".log").open("w") as log:
-        process = subprocess.Popen([binary, "--config", config], cwd=config.parent, stdout=log, stderr=subprocess.STDOUT)
+        process = start_server([binary, "--config", config], cwd=config.parent, stdout=log, stderr=subprocess.STDOUT)
         try:
             def ready(data):
                 if process.poll() is not None:
@@ -66,11 +67,10 @@ def server(binary, config, label):
             wait_status(config.with_name("status.json"), ready)
             yield
         finally:
-            if process.poll() is None:
-                process.terminate()
             try:
+                request_stop(process)
                 process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 process.kill()
                 process.wait()
                 raise

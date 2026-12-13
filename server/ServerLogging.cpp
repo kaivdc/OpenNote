@@ -16,7 +16,7 @@ std::ofstream serverLogFile;
 }
 
 // Opens the server log file in append mode
-bool openServerLog(const std::string& path) {
+bool openServerLog(const std::filesystem::path& path) {
     std::lock_guard<std::mutex> lock(serverLogMutex);
     serverLogFile.open(path, std::ios::app);
     return serverLogFile.is_open();
@@ -27,7 +27,11 @@ void logServerMessage(const std::string& level, const std::string& message) {
     const std::chrono::system_clock::time_point currentTime = std::chrono::system_clock::now();
     const std::time_t currentTimeValue = std::chrono::system_clock::to_time_t(currentTime);
     std::tm localTime{};
+#ifdef _WIN32
+    if (localtime_s(&localTime, &currentTimeValue) != 0) {
+#else
     if (localtime_r(&currentTimeValue, &localTime) == nullptr) {
+#endif
         return;
     }
 

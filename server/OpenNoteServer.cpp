@@ -5,17 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <iostream>
-#include <sys/file.h>
-#include <sys/stat.h>
-#include <signal.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <poll.h>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -43,6 +33,18 @@
 #include "BoardDatabase.h"
 #include "ServerBoardCommandProcessor.h"
 #include "ServerLogging.h"
+#include "PlatformPaths.h"
+
+#ifdef _WIN32
+#include "WindowsArguments.h"
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace std;
 using json = nlohmann::json;
@@ -55,11 +57,14 @@ constexpr int PACKET_READ_TIMEOUT_SECONDS = 60;
 constexpr int PACKET_WRITE_TIMEOUT_SECONDS = 10;
 #define MAX_LINE 256
 
-int listener = -1;  // listening socket descriptor
+#ifdef _WIN32
+std::atomic_bool serverStopping{false};
+#else
 volatile sig_atomic_t serverStopping = 0;
+#endif
 
 unordered_map<uint32_t, BoardState> activeBoards; // Maps boardID to boardState in memory
-unordered_map<int, uint32_t> clientBoardMap; // Maps socket identifier to a active boardID
+unordered_map<int, uint32_t> clientBoardMap; // Maps peer IDs to active boards
 unordered_map<int, vector<json>> activeSelections; // Maps each client to the objects they have selected
 BoardDatabase boardDatabase;
 std::unique_ptr<AccessStore> accessStore;
@@ -76,7 +81,9 @@ struct OutboundPacket {
 };
 
 struct ClientOutboundQueue {
-    ClientOutboundQueue(int socket, string peer) : transport(socket), address(std::move(peer)) {}
+    ClientOutboundQueue(Socket connection, string peer)
+        : socket(std::move(connection)), transport(socket.get()), address(std::move(peer)) {}
+    Socket socket;
     PacketTransport transport;
     const string address;
     std::atomic<std::time_t> expires{0};
@@ -129,7 +136,7 @@ void waitForOutboundQueue(const shared_ptr<ClientOutboundQueue>& outboundQueue);
 string opcodeName(uint8_t msgType) {
     switch (static_cast<OpCode>(msgType)) {
         case OpCode::HEARTBEAT: return "HEARTBEAT";
-        case OpCode::ERROR: return "ERROR";
+        case OpCode::ERROR_RESPONSE: return "ERROR";
         case OpCode::MOVE_CARD: return "MOVE_CARD";
         case OpCode::EDIT_CARD_CONTENT: return "EDIT_CARD_CONTENT";
         case OpCode::CREATE_CARD: return "CREATE_CARD";
@@ -162,10 +169,18 @@ string opcodeName(uint8_t msgType) {
 }
 
 // Lets the listener loop stop when the process receives a shutdown signal
+#ifdef _WIN32
+BOOL WINAPI stopServer(DWORD event) {
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
+    serverStopping = true;
+    return TRUE;
+}
+#else
 void stopServer(int signalNumber) {
     (void)signalNumber;
     serverStopping = 1;
 }
+#endif
 
 using NetworkClock = PacketTransport::Clock;
 
@@ -181,7 +196,7 @@ void dispatchRequest(int socket, OpCode operation, const string& payload) {
         case OpCode::HEARTBEAT:
             logServerMessage("INFO", "clientSocket=" + to_string(socket) + " request=HEARTBEAT outcome=received");
             break;
-        case OpCode::ERROR: {
+        case OpCode::ERROR_RESPONSE: {
             const json report = json::parse(payload, nullptr, false);
             const auto unknown = report.is_object() && report.contains("unknownOpcode") &&
                 report["unknownOpcode"].is_number_integer() ? report["unknownOpcode"].dump() : "unknown";
@@ -218,32 +233,29 @@ void dispatchRequest(int socket, OpCode operation, const string& payload) {
     }
 }
 
-void ChildThread(long childSocket) {
+void ChildThread(int childSocket) {
+    struct Completion {
+        ~Completion() { finishClientThread(); }
+    } completion;
     shared_ptr<ClientOutboundQueue> queue;
     {
         lock_guard lock(clientSocketsMutex);
         const auto client = activeClients.find(childSocket);
         if (client != activeClients.end()) queue = client->second;
     }
-    if (!queue) {
-        close(childSocket);
-        finishClientThread();
-        return;
-    }
+    if (!queue) return;
 
     if (serverAccess) {
         string error;
         if (!queue->transport.startTls(serverTls, true, {}, NetworkClock::now() + chrono::seconds(8), error) ||
-            !serverAccess->authenticate(queue->transport, queue->address)) {
+            !serverAccess->authenticate(childSocket, queue->transport, queue->address)) {
             logServerMessage("INFO", "clientSocket=" + to_string(childSocket) + " event=connection_ended reason=secure_setup");
             closeClientSocket(childSocket);
-            finishClientThread();
             return;
         }
         queue->expires = serverAccess->session(childSocket).expires;
         if (queue->expires == 0) {
             closeClientSocket(childSocket);
-            finishClientThread();
             return;
         }
     }
@@ -254,7 +266,6 @@ void ChildThread(long childSocket) {
     } catch (const system_error& error) {
         logServerMessage("ERROR", string("Could not start the client writer: ") + error.what());
         closeClientSocket(childSocket);
-        finishClientThread();
         return;
     }
 
@@ -310,7 +321,6 @@ void ChildThread(long childSocket) {
     stopOutboundQueue(childSocket);
     writer.join();
     closeClientSocket(childSocket);
-    finishClientThread();
 }
 
 // Adds one packet to a client queue without waiting for the socket
@@ -330,7 +340,7 @@ bool sendPacket(int sock, uint8_t opcode, const string& payloadStr) {
         lock_guard<mutex> lock(outboundQueue->queueMutex);
         if (outboundQueue->stopping || outboundQueue->queuedBytes + packetBytes > MAX_OUTBOUND_QUEUE_BYTES) {
             logServerMessage("WARN", "clientSocket=" + to_string(sock) + " event=outbound_queue_limit_reached");
-            shutdown(sock, SHUT_RDWR);
+            outboundQueue->transport.interrupt();
             return false;
         }
         outboundQueue->packets.push({opcode, payloadStr, packetBytes});
@@ -372,7 +382,7 @@ void sendQueuedPackets(int clientSocket, const shared_ptr<ClientOutboundQueue>& 
         }
         if (!sent) {
             logServerMessage("WARN", "clientSocket=" + to_string(clientSocket) + " event=send_failed_or_timed_out");
-            shutdown(clientSocket, SHUT_RDWR);
+            outboundQueue->transport.interrupt();
             outboundQueue->ready.notify_all();
             return;
         }
@@ -398,7 +408,7 @@ void stopOutboundQueue(int clientSocket) {
     }
     outboundQueue->ready.notify_all();
     outboundQueue->empty.notify_all();
-    shutdown(clientSocket, SHUT_RDWR);
+    outboundQueue->transport.interrupt();
 }
 
 // Waits briefly for an error reply to finish before closing a client
@@ -414,7 +424,6 @@ void closeClientSocket(int clientSocket) {
     if (serverAccess) serverAccess->forget(clientSocket);
     lock_guard<mutex> lock(clientSocketsMutex);
     activeClients.erase(clientSocket);
-    close(clientSocket);
 }
 
 // Sends a JSON error response to one client
@@ -430,7 +439,7 @@ void sendError(int sock, int errCode, const string& errorMsg, const string& requ
         }
     }
     const string jsonPayload = errorPayload.dump();
-    if (!sendPacket(sock, static_cast<uint8_t>(OpCode::ERROR), jsonPayload)) {
+    if (!sendPacket(sock, static_cast<uint8_t>(OpCode::ERROR_RESPONSE), jsonPayload)) {
         logServerMessage("ERROR", "clientSocket=" + to_string(sock) + " request=" + requestType + " response=send_failed");
     }
 }
@@ -438,6 +447,24 @@ void sendError(int sock, int errCode, const string& errorMsg, const string& requ
 // Starts the server listener and accepts client connections
 class InstanceLock {
 public:
+#ifdef _WIN32
+    explicit InstanceLock(const std::filesystem::path& path)
+        : descriptor(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)) {
+        if (descriptor == INVALID_HANDLE_VALUE) {
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Could not open server instance lock");
+        }
+        OVERLAPPED range{};
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(descriptor, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !LockFileEx(descriptor, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range)) {
+            const DWORD error = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ? ERROR_ACCESS_DENIED : GetLastError();
+            CloseHandle(descriptor);
+            throw std::system_error(static_cast<int>(error), std::system_category(), "Could not lock the board database for this server");
+        }
+    }
+    ~InstanceLock() { CloseHandle(descriptor); }
+#else
     explicit InstanceLock(const std::filesystem::path& path)
         : descriptor(open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)) {
         if (descriptor < 0) throw std::runtime_error("Could not open server instance lock: " + string(strerror(errno)));
@@ -448,11 +475,16 @@ public:
         }
     }
     ~InstanceLock() { close(descriptor); }
+#endif
     InstanceLock(const InstanceLock&) = delete;
     InstanceLock& operator=(const InstanceLock&) = delete;
 
 private:
+#ifdef _WIN32
+    HANDLE descriptor;
+#else
     int descriptor;
+#endif
 };
 
 json serverStatus(const ServerConfig& config, string state) {
@@ -477,14 +509,18 @@ json serverStatus(const ServerConfig& config, string state) {
     if (!count && state == "ready") state = "degraded";
     return {
         {"state", state},
+#ifdef _WIN32
+        {"pid", GetCurrentProcessId()},
+#else
         {"pid", getpid()},
+#endif
         {"board_listener", address(config.listener)},
         {"share_endpoint", sharing ? address(*sharing) : json(nullptr)},
         {"share_scope", config.advertisedEndpoint ? "configured" :
             (isLoopbackAddress(config.listener.host) ? "loopback" : "lan")},
         {"connected_clients", clients},
         {"saved_boards", count ? json(*count) : json(nullptr)},
-        {"database_path", config.databasePath.string()},
+        {"database_path", pathToUtf8(config.databasePath)},
         {"last_backup", readBackupStatus(config)},
         {"configured_admin_listener", config.adminListener ? address(*config.adminListener) : json(nullptr)},
         {"configured_discovery_name", config.discoveryName.empty() ? json(nullptr) : json(config.discoveryName)}
@@ -508,9 +544,11 @@ void prepareDirectory(const std::filesystem::path& path) {
     if (!path.empty() && path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
 }
 
-int main(int argc, char* argv[]) {
+int runServer(int argc, char* argv[]) {
+    std::optional<SocketRuntime> network;
     ServerLaunch launch;
     try {
+        network.emplace();
         launch = parseServerLaunch(argc, argv);
     } catch (const std::exception& error) {
         logServerMessage("ERROR", error.what());
@@ -524,7 +562,9 @@ int main(int argc, char* argv[]) {
     }
 
     const ServerConfig& config = launch.config;
+#ifndef _WIN32
     umask(0077);
+#endif
     if (!launch.backupDestination.empty()) {
         return runServerBackup(config, launch.backupDestination) ? 0 : 1;
     }
@@ -539,12 +579,12 @@ int main(int argc, char* argv[]) {
         logServerMessage("ERROR", error.what());
         return 1;
     }
-    if (!config.logPath.empty() && !openServerLog(config.logPath.string())) {
+    if (!config.logPath.empty() && !openServerLog(config.logPath)) {
         logServerMessage("WARN", "Could not open the configured log file; writing to the console only");
     }
 
     logServerMessage("INFO", "Server starting port=" + to_string(config.listener.port));
-    if (!boardDatabase.open(config.databasePath.string())) return 1;
+    if (!boardDatabase.open(pathToUtf8(config.databasePath))) return 1;
     try {
         accessStore = std::make_unique<AccessStore>(boardDatabase.accessConnection());
         const bool protectedDatabase = accessStore->activated();
@@ -559,7 +599,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (config.listener.tls) {
-            serverTls = serverTlsContext(config.tlsCertificate.string(), config.tlsPrivateKey.string());
+            serverTls = serverTlsContext(pathToUtf8(config.tlsCertificate), pathToUtf8(config.tlsPrivateKey));
             accessStore->activate(config.legacyOwner);
             serverAccess = std::make_unique<ServerAccess>(*accessStore, stateMutex, config.sessionSeconds);
         }
@@ -569,35 +609,28 @@ int main(int argc, char* argv[]) {
     }
     logServerMessage("INFO", "Board database ready");
 
-    listener = socket(AF_INET, SOCK_STREAM, 0);
-    if (listener < 0) {
-        logServerMessage("ERROR", string("socket failed: ") + strerror(errno));
-        return 1;
-    }
-
-    const int yes = 1;
-    if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) < 0 ||
-        fcntl(listener, F_SETFL, O_NONBLOCK) < 0 || fcntl(listener, F_SETFD, FD_CLOEXEC) < 0) {
-        logServerMessage("ERROR", string("Could not configure listener socket: ") + strerror(errno));
-        close(listener);
-        return 1;
-    }
-
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_port = htons(config.listener.port);
     inet_pton(AF_INET, config.listener.host.c_str(), &address.sin_addr);
-    if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
-        listen(listener, 10) < 0) {
+    string listenerError;
+    auto listener = listenTcp(address, 10, listenerError);
+    if (!listener) {
         logServerMessage("ERROR", string("Could not listen on ") + endpointAddress(config.listener) +
-                         ": " + strerror(errno));
-        close(listener);
+                         ": " + listenerError);
         return 1;
     }
 
+#ifdef _WIN32
+    if (!SetConsoleCtrlHandler(stopServer, TRUE)) {
+        logServerMessage("ERROR", "Could not register the console shutdown handler.");
+        return 1;
+    }
+#else
     signal(SIGINT, stopServer);
     signal(SIGTERM, stopServer);
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     AdminServer admin;
     if (config.adminListener) {
@@ -606,7 +639,6 @@ int main(int argc, char* argv[]) {
                 return serverStatus(config, boardsHealthy ? "ready" : "degraded");
             }, error)) {
             logServerMessage("ERROR", "Could not open the local admin listener: " + error);
-            close(listener);
             return 1;
         }
         logServerMessage("INFO", "Admin dashboard at http://" + endpointAddress(*config.adminListener));
@@ -617,7 +649,6 @@ int main(int argc, char* argv[]) {
         autoSaveThread = thread(autoSaveBoards, std::cref(config));
     } catch (const system_error& error) {
         logServerMessage("ERROR", string("Could not start the board auto-save thread: ") + error.what());
-        close(listener);
         return 1;
     }
 
@@ -631,40 +662,48 @@ int main(int argc, char* argv[]) {
         if (isLoopbackAddress(config.listener.host)) {
             logServerMessage("WARN", "LAN discovery requires a board listener on a local-network interface");
         } else if (!announceLan(advertisement, config.discoveryName, config.listener, config.advertisedEndpoint)) {
-            logServerMessage("WARN", "LAN discovery could not start avahi-publish-service");
+            logServerMessage("WARN", "LAN discovery could not start the local advertisement");
         }
     }
 
+    int nextPeer = 1;
     while (!serverStopping) {
         if (advertisement.reap()) logServerMessage("WARN", "The OpenNote LAN advertisement stopped");
-        pollfd incoming{listener, POLLIN, 0};
-        const int available = poll(&incoming, 1, 250);
-        if (available == 0 || (available < 0 && errno == EINTR)) continue;
-        if (available < 0 || (incoming.revents & POLLIN) == 0) {
+        const int available = waitSocket(listener.get(), POLLIN, 250);
+        if (available == 0 || (available < 0 && socketInterrupted(socketError()))) continue;
+        if (available < 0) {
             logServerMessage("ERROR", "The server listener stopped accepting connections");
             break;
         }
 
         sockaddr_in remoteAddress{};
-        socklen_t length = sizeof(remoteAddress);
-        const int client = accept(listener, reinterpret_cast<sockaddr*>(&remoteAddress), &length);
-        if (client < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            logServerMessage("ERROR", string("accept failed: ") + strerror(errno));
+        SocketLength length = sizeof(remoteAddress);
+        Socket connection(accept(listener.get(), reinterpret_cast<sockaddr*>(&remoteAddress), &length));
+        if (!connection) {
+            const int error = socketError();
+            if (socketInterrupted(error) || socketWouldBlock(error)) continue;
+            logServerMessage("ERROR", "accept failed: " + socketErrorMessage(error));
             break;
+        }
+        if (!configureSocket(connection.get())) {
+            logServerMessage("WARN", "Could not configure a client connection: " + socketErrorMessage(socketError()));
+            continue;
         }
 
         char remoteHost[INET_ADDRSTRLEN] = {};
         inet_ntop(AF_INET, &remoteAddress.sin_addr, remoteHost, sizeof(remoteHost));
+        int client;
         {
             lock_guard<mutex> lock(clientSocketsMutex);
             if (activeClients.size() >= MAX_ACTIVE_CLIENTS) {
-                logServerMessage("WARN", "clientSocket=" + to_string(client) +
-                                 " event=connection_rejected reason=client_limit");
-                close(client);
+                logServerMessage("WARN", "event=connection_rejected reason=client_limit");
                 continue;
             }
-            activeClients.emplace(client, make_shared<ClientOutboundQueue>(client, remoteHost));
+            do {
+                client = nextPeer;
+                nextPeer = nextPeer == numeric_limits<int>::max() ? 1 : nextPeer + 1;
+            } while (activeClients.contains(client));
+            activeClients.emplace(client, make_shared<ClientOutboundQueue>(std::move(connection), remoteHost));
         }
         logServerMessage("INFO", "clientSocket=" + to_string(client) + " event=connected address=" + remoteHost);
 
@@ -673,7 +712,7 @@ int main(int argc, char* argv[]) {
             activeClientThreads++;
         }
         try {
-            thread(ChildThread, static_cast<long>(client)).detach();
+            thread(ChildThread, client).detach();
         } catch (const system_error& error) {
             logServerMessage("ERROR", string("Client thread creation failed: ") + error.what());
             cleanupClientSession(client, "thread_creation_failed");
@@ -685,8 +724,8 @@ int main(int argc, char* argv[]) {
 
     advertisement.stop();
     admin.stop();
-    close(listener);
-    listener = -1;
+    listener.reset();
+    logServerMessage("INFO", "Stopping board sessions");
     stopClientConnections();
     waitForClientThreads();
     stopAutoSave();
@@ -697,6 +736,19 @@ int main(int argc, char* argv[]) {
     logServerMessage("INFO", "Server shutting down");
     return serverStopping && saved ? 0 : 1;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t* argv[]) {
+    try {
+        return runWithUtf8Arguments(argc, argv, runServer);
+    } catch (const std::exception& error) {
+        logServerMessage("ERROR", error.what());
+        return 1;
+    }
+}
+#else
+int main(int argc, char* argv[]) { return runServer(argc, argv); }
+#endif
 
 // Returns the board assigned to a client while the state lock is held
 BoardState* getBoardForSocketLocked(int clientSocket) {
@@ -1049,11 +1101,11 @@ void cleanupClientSession(int clientSocket, const string& disconnectReason) {
 void stopClientConnections() {
     lock_guard<mutex> lock(clientSocketsMutex);
     serverShuttingDown = true;
-    for (const auto& client : activeClients) {
-        const int clientSocket = client.first;
-        if (shutdown(clientSocket, SHUT_RDWR) == -1 && errno != ENOTCONN) {
-            logServerMessage("WARN", "clientSocket=" + to_string(clientSocket) +
-                             " shutdown failed: " + strerror(errno));
+    for (const auto& [peer, client] : activeClients) {
+        const int error = client->transport.interrupt();
+        if (error && !socketNotConnected(error)) {
+            logServerMessage("WARN", "clientSocket=" + to_string(peer) +
+                             " shutdown failed: " + socketErrorMessage(error));
         }
     }
 }

@@ -3,8 +3,12 @@
 
 #include <iostream>
 #include <semaphore>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 namespace {
 using Clock = PacketTransport::Clock;
@@ -16,7 +20,7 @@ bool response(PacketTransport& transport, OpCode opcode, const nlohmann::json& b
 }
 
 void reject(PacketTransport& transport, int status, const std::string& message, const char* request) {
-    response(transport, OpCode::ERROR, {{"errCode", status}, {"errorMsg", message}, {"requestType", request}});
+    response(transport, OpCode::ERROR_RESPONSE, {{"errCode", status}, {"errorMsg", message}, {"requestType", request}});
 }
 
 bool readAuthFrame(PacketTransport& transport, std::uint8_t& opcode, nlohmann::json& body,
@@ -50,7 +54,7 @@ bool ServerAccess::allowPassword(const std::string& address) {
     return true;
 }
 
-bool ServerAccess::authenticate(PacketTransport& transport, const std::string& address) {
+bool ServerAccess::authenticate(int peer, PacketTransport& transport, const std::string& address) {
     const auto deadline = Clock::now() + 12s;
     try {
         std::uint8_t opcode{};
@@ -116,7 +120,7 @@ bool ServerAccess::authenticate(PacketTransport& transport, const std::string& a
         }
         {
             std::lock_guard lock(mutex_);
-            connected_[transport.socket()] = login;
+            connected_[peer] = login;
         }
         return response(transport, OpCode::LOGIN,
                         {{"name", login.account.name}, {"token", token}, {"expires_at", login.expires}});
@@ -142,22 +146,36 @@ void ServerAccess::forget(int socket) {
 }
 
 std::string readOperatorPassword() {
+#ifdef _WIN32
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD original = 0;
+    const bool terminal = GetConsoleMode(input, &original) != 0;
+#else
     const bool terminal = isatty(STDIN_FILENO);
     termios original{};
-    bool hidden = false;
+#endif
     if (terminal) {
         std::cerr << "Password: " << std::flush;
+#ifdef _WIN32
+        if (!SetConsoleMode(input, original & ~ENABLE_ECHO_INPUT)) {
+            throw std::runtime_error("Could not disable password echo.");
+        }
+#else
         if (tcgetattr(STDIN_FILENO, &original) != 0) throw std::runtime_error("Could not read terminal settings.");
         auto settings = original;
         settings.c_lflag &= ~ECHO;
-        hidden = tcsetattr(STDIN_FILENO, TCSAFLUSH, &settings) == 0;
-        if (!hidden) throw std::runtime_error("Could not disable password echo.");
+        if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &settings) != 0) throw std::runtime_error("Could not disable password echo.");
+#endif
     }
 
     std::string password;
     const bool read = static_cast<bool>(std::getline(std::cin, password));
-    if (hidden) {
+    if (terminal) {
+#ifdef _WIN32
+        SetConsoleMode(input, original);
+#else
         tcsetattr(STDIN_FILENO, TCSANOW, &original);
+#endif
         std::cerr << '\n';
     }
     if (!read) throw std::runtime_error("Supply a password on standard input.");

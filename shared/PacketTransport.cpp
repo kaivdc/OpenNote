@@ -2,16 +2,10 @@
 #include "BoardStructs.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
-#include <cerrno>
-#include <climits>
 #include <cstring>
-#include <fcntl.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
-#include <poll.h>
 #include <stdexcept>
-#include <sys/socket.h>
 
 namespace {
 using Clock = PacketTransport::Clock;
@@ -33,21 +27,21 @@ TlsContext makeContext(const SSL_METHOD* method) {
     return context;
 }
 
-bool expired(Clock::time_point deadline, const std::atomic_bool* cancelled) {
-    return (cancelled && cancelled->load()) || Clock::now() >= deadline;
+bool expired(Clock::time_point deadline, const std::atomic_bool& interrupted, const std::atomic_bool* cancelled) {
+    return interrupted.load() || (cancelled && cancelled->load()) || Clock::now() >= deadline;
 }
 
-bool waitFor(int socket, short events, Clock::time_point deadline, const std::atomic_bool* cancelled) {
-    while (!expired(deadline, cancelled)) {
+bool waitFor(SocketHandle socket, short events, Clock::time_point deadline, const std::atomic_bool& interrupted,
+             const std::atomic_bool* cancelled) {
+    while (!expired(deadline, interrupted, cancelled)) {
         const auto interval = cancelled ? 100ms : 1000ms;
         const auto next = deadline == Clock::time_point::max() ? interval
             : std::chrono::duration_cast<std::chrono::milliseconds>(
                   std::clamp(deadline - Clock::now(), Clock::duration::zero(), Clock::duration(interval)));
-        pollfd descriptor{socket, events, 0};
-        const int ready = poll(&descriptor, 1, static_cast<int>(next.count() + 1));
-        if (ready < 0 && errno == EINTR) continue;
+        const int ready = waitSocket(socket, events, static_cast<int>(next.count() + 1));
+        if (ready < 0 && socketInterrupted(socketError())) continue;
         if (ready < 0) return false;
-        if (ready > 0) return !(descriptor.revents & POLLNVAL);
+        if (ready > 0) return true;
     }
     return false;
 }
@@ -57,6 +51,57 @@ short retryEvent(int sslError) {
     if (sslError == SSL_ERROR_WANT_WRITE) return POLLOUT;
     return 0;
 }
+
+#ifdef _WIN32
+int readBioSocket(BIO* bio, char* buffer, int size) {
+    BIO_clear_retry_flags(bio);
+    const auto socket = *static_cast<const SocketHandle*>(BIO_get_data(bio));
+    const auto moved = readSocket(socket, buffer, size);
+    if (moved < 0) {
+        const int error = socketError();
+        if (socketWouldBlock(error) || socketInterrupted(error)) BIO_set_retry_read(bio);
+    }
+    return static_cast<int>(moved);
+}
+
+int writeBioSocket(BIO* bio, const char* buffer, int size) {
+    BIO_clear_retry_flags(bio);
+    const auto socket = *static_cast<const SocketHandle*>(BIO_get_data(bio));
+    const auto moved = writeSocket(socket, buffer, size);
+    if (moved < 0) {
+        const int error = socketError();
+        if (socketWouldBlock(error) || socketInterrupted(error)) BIO_set_retry_write(bio);
+    }
+    return static_cast<int>(moved);
+}
+
+bool attachTlsSocket(SSL* tls, SocketHandle& socket) {
+    // Keep the full-width Winsock handle. The connection owns it for the lifetime of the BIO.
+    static const auto method = [] {
+        std::unique_ptr<BIO_METHOD, decltype(&BIO_meth_free)> value(
+            BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "OpenNote Winsock"), BIO_meth_free);
+        if (value && (BIO_meth_set_read(value.get(), readBioSocket) != 1 ||
+                      BIO_meth_set_write(value.get(), writeBioSocket) != 1 ||
+                      BIO_meth_set_ctrl(value.get(), [](BIO*, int command, long, void*) -> long {
+                          return command == BIO_CTRL_FLUSH ? 1 : 0;
+                      }) != 1)) {
+            value.reset();
+        }
+        return value;
+    }();
+    if (!method) return false;
+    BIO* bio = BIO_new(method.get());
+    if (!bio) return false;
+    BIO_set_data(bio, &socket);
+    BIO_set_init(bio, 1);
+    SSL_set_bio(tls, bio, bio);
+    return true;
+}
+#else
+bool attachTlsSocket(SSL* tls, SocketHandle socket) {
+    return SSL_set_fd(tls, socket) == 1;
+}
+#endif
 } // namespace
 
 TlsContext serverTlsContext(const std::string& certificate, const std::string& privateKey) {
@@ -72,8 +117,12 @@ TlsContext serverTlsContext(const std::string& certificate, const std::string& p
 TlsContext clientTlsContext(const std::string& caFile) {
     auto context = makeContext(TLS_client_method());
     SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
-    const int configured = caFile.empty() ? SSL_CTX_set_default_verify_paths(context.get())
-        : SSL_CTX_load_verify_locations(context.get(), caFile.c_str(), nullptr);
+    const int configured = !caFile.empty() ? SSL_CTX_load_verify_locations(context.get(), caFile.c_str(), nullptr)
+#ifdef _WIN32
+        : SSL_CTX_load_verify_store(context.get(), "org.openssl.winstore:");
+#else
+        : SSL_CTX_set_default_verify_paths(context.get());
+#endif
     if (configured != 1) throw diagnostic("Could not load trusted certificate authorities");
     return context;
 }
@@ -81,10 +130,8 @@ TlsContext clientTlsContext(const std::string& caFile) {
 bool PacketTransport::startTls(const TlsContext& context, bool server, const std::string& host,
                                Clock::time_point deadline, std::string& error,
                                const std::atomic_bool* cancelled) {
-    const int flags = fcntl(socket_, F_GETFL);
     tls_.reset(SSL_new(context.get()));
-    if (flags < 0 || fcntl(socket_, F_SETFL, flags | O_NONBLOCK) < 0 ||
-        !tls_ || SSL_set_fd(tls_.get(), socket_) != 1) {
+    if (!tls_ || !attachTlsSocket(tls_.get(), socket_)) {
         error = "Could not initialize the TLS connection.";
         return false;
     }
@@ -95,16 +142,18 @@ bool PacketTransport::startTls(const TlsContext& context, bool server, const std
         SSL_set_hostflags(tls_.get(), X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         in_addr ip{};
         const bool ipv4 = inet_pton(AF_INET, host.c_str(), &ip) == 1;
+        X509_VERIFY_PARAM* identity = SSL_get0_param(tls_.get());
         const bool configured = ipv4
-            ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls_.get()), host.c_str()) == 1
-            : SSL_set_tlsext_host_name(tls_.get(), host.c_str()) == 1 && SSL_set1_host(tls_.get(), host.c_str()) == 1;
+            ? X509_VERIFY_PARAM_set1_ip_asc(identity, host.c_str()) == 1
+            : SSL_set_tlsext_host_name(tls_.get(), host.c_str()) == 1
+                && X509_VERIFY_PARAM_set1_host(identity, host.c_str(), host.size()) == 1;
         if (!configured) {
             error = "Could not configure server identity verification.";
             return false;
         }
     }
 
-    while (!expired(deadline, cancelled)) {
+    while (!expired(deadline, interrupted_, cancelled)) {
         ERR_clear_error();
         const int result = SSL_do_handshake(tls_.get());
         if (result == 1) return true;
@@ -119,7 +168,7 @@ bool PacketTransport::startTls(const TlsContext& context, bool server, const std
             error = "Could not establish TLS with this endpoint.";
             return false;
         }
-        if (!waitFor(socket_, events, deadline, cancelled)) break;
+        if (!waitFor(socket_, events, deadline, interrupted_, cancelled)) break;
     }
     error = "The TLS handshake timed out.";
     return false;
@@ -128,7 +177,7 @@ bool PacketTransport::startTls(const TlsContext& context, bool server, const std
 bool PacketTransport::transfer(char* read, const char* write, std::size_t size, Clock::time_point deadline,
                                const std::atomic_bool* cancelled) {
     for (std::size_t done = 0; done < size;) {
-        if (expired(deadline, cancelled)) return false;
+        if (expired(deadline, interrupted_, cancelled)) return false;
         std::size_t moved = 0;
         short events = 0;
         if (tls_) {
@@ -140,24 +189,27 @@ bool PacketTransport::transfer(char* read, const char* write, std::size_t size, 
                 if (result != 1) events = retryEvent(SSL_get_error(tls_.get(), result));
             }
         } else {
-#ifdef MSG_NOSIGNAL
-            constexpr int sendFlags = MSG_DONTWAIT | MSG_NOSIGNAL;
-#else
-            constexpr int sendFlags = MSG_DONTWAIT;
-#endif
-            const auto count = read ? recv(socket_, read + done, size - done, MSG_DONTWAIT)
-                                    : send(socket_, write + done, size - done, sendFlags);
+            const auto count = read ? readSocket(socket_, read + done, size - done)
+                                    : writeSocket(socket_, write + done, size - done);
             if (count > 0) moved = static_cast<std::size_t>(count);
-            if (count < 0 && errno == EINTR) continue;
-            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) events = read ? POLLIN : POLLOUT;
+            if (count < 0) {
+                const int code = socketError();
+                if (socketInterrupted(code)) continue;
+                if (socketWouldBlock(code)) events = read ? POLLIN : POLLOUT;
+            }
         }
         if (moved) {
             done += moved;
             continue;
         }
-        if (!events || !waitFor(socket_, events, deadline, cancelled)) return false;
+        if (!events || !waitFor(socket_, events, deadline, interrupted_, cancelled)) return false;
     }
     return true;
+}
+
+int PacketTransport::interrupt() {
+    interrupted_ = true;
+    return shutdown(socket_, ShutdownBoth) == 0 ? 0 : socketError();
 }
 
 bool PacketTransport::readHeader(std::uint8_t& opcode, std::uint32_t& size, Clock::time_point deadline,

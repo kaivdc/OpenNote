@@ -9,24 +9,8 @@
 #include <memory>
 #include <optional>
 
-class ConnectedSocket {
-public:
-    explicit ConnectedSocket(int descriptor = -1) : descriptor_(descriptor) {}
-    ConnectedSocket(const ConnectedSocket&) = delete;
-    ConnectedSocket& operator=(const ConnectedSocket&) = delete;
-    ConnectedSocket(ConnectedSocket&& other) noexcept;
-    ConnectedSocket& operator=(ConnectedSocket&& other) noexcept;
-    ~ConnectedSocket();
-
-    int get() const { return descriptor_; }
-    explicit operator bool() const { return descriptor_ >= 0; }
-
-private:
-    int descriptor_;
-};
-
 struct ConnectResult {
-    ConnectedSocket socket;
+    Socket socket;
     std::string error;
     std::unique_ptr<PacketTransport> transport{};
 };
@@ -68,7 +52,7 @@ public:
 private:
     void receive();
 
-    ConnectedSocket socket_;
+    Socket socket_;
     std::unique_ptr<PacketTransport> transport_;
     LocalBoardCommandHandler commands_;
     mutable std::mutex packetsMutex_;

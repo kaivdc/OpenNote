@@ -1,7 +1,6 @@
 #include "LocalBoardCommandHandler.h"
 
 #include <iostream>
-#include <sys/socket.h>
 #include <utility>
 
 // Connects the handler to the server socket
@@ -46,7 +45,7 @@ void LocalBoardCommandHandler::sendingLoop() {
                 return stoppingSender || !outgoingPackets.empty();
             });
             if (outgoingPackets.empty()) {
-                if (!transport.encrypted()) shutdown(transport.socket(), SHUT_WR);
+                if (!transport.encrypted()) shutdown(transport.socket(), ShutdownWrite);
                 return;
             }
             packet = std::move(outgoingPackets.front());
@@ -62,7 +61,7 @@ void LocalBoardCommandHandler::sendingLoop() {
                 stoppingSender = true;
                 outgoingPackets = {};
             }
-            shutdown(transport.socket(), SHUT_RDWR);
+            transport.interrupt();
             return;
         }
     }
@@ -88,7 +87,7 @@ void LocalBoardCommandHandler::stopSending(bool discardPending) {
 }
 
 void LocalBoardCommandHandler::reportUnknownOpcode(std::uint8_t opcode) {
-    queueBoardCommand(OpCode::ERROR, {{"errCode", 400},
+    queueBoardCommand(OpCode::ERROR_RESPONSE, {{"errCode", 400},
                                      {"errorMsg", "The server sent an unknown opcode."},
                                      {"unknownOpcode", opcode}});
 }

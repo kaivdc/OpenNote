@@ -8,8 +8,14 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
+#include <stdexcept>
 #include <nlohmann/json.hpp>
 #include <vector>
+
+#ifdef _WIN32
+#include <shlobj.h>
+#endif
 
 using json = nlohmann::json;
 
@@ -26,8 +32,17 @@ struct Settings {
     float defaultConnectorThickness = 10.0f;
 
     static std::filesystem::path directory() {
+#ifdef _WIN32
+        if (const auto* dir = _wgetenv(L"OPENNOTE_CONFIG_DIR"); dir && *dir) return std::filesystem::path(dir);
+        PWSTR folder = nullptr;
+        const auto result = SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &folder);
+        if (FAILED(result)) throw std::runtime_error("Could not locate the Windows OpenNote settings directory.");
+        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owned(folder, CoTaskMemFree);
+        return std::filesystem::path(owned.get()) / "OpenNote";
+#else
         const char* dir = std::getenv("OPENNOTE_CONFIG_DIR");
         return dir && *dir ? std::filesystem::path(dir) : std::filesystem::path{};
+#endif
     }
 
     void rememberServer(const ServerEndpoint& endpoint) {

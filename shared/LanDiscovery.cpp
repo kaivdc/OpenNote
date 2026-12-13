@@ -1,7 +1,9 @@
 #include "LanDiscovery.h"
 #include "AccessProtocol.h"
+#include "Socket.h"
 
-#include <arpa/inet.h>
+#include <tuple>
+#ifndef _WIN32
 #include <cerrno>
 #include <chrono>
 #include <fcntl.h>
@@ -9,10 +11,10 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <thread>
-#include <tuple>
 #include <unistd.h>
 
 extern char** environ;
+#endif
 
 namespace {
 constexpr std::string_view Service = "_opennote._tcp";
@@ -63,6 +65,11 @@ std::string_view txt(std::string_view record, std::string_view property) {
 }
 } // namespace
 
+#ifdef _WIN32
+bool DiscoveryProcess::start(const std::vector<std::string>&, bool) { return false; }
+void DiscoveryProcess::stop() {}
+bool DiscoveryProcess::reap() { return false; }
+#else
 bool DiscoveryProcess::start(const std::vector<std::string>& arguments, bool capture) {
     stop();
     int pipes[2] = {-1, -1};
@@ -132,6 +139,7 @@ bool DiscoveryProcess::reap() {
     pipe_ = -1;
     return true;
 }
+#endif
 
 void LanBrowser::show(bool visible) {
     if (visible == visible_) return;
@@ -139,14 +147,19 @@ void LanBrowser::show(bool visible) {
     error_.clear();
     pending_.clear();
     records_.clear();
+#ifdef _WIN32
+    if (visible) error_ = "Use a host and port to connect manually on Windows.";
+#else
     if (!visible) {
         process_.stop();
     } else if (!process_.start({"avahi-browse", "--parsable", "--resolve", std::string(Service)}, true)) {
         error_ = "Local discovery needs Avahi. Use a host and port to connect manually.";
     }
+#endif
 }
 
 void LanBrowser::update() {
+#ifndef _WIN32
     if (!process_.running()) return;
     char buffer[4096];
     // Limit work in one frame when a busy network returns many services.
@@ -164,6 +177,7 @@ void LanBrowser::update() {
         records_.clear();
         error_ = "The local discovery service is unavailable. Use a host and port to connect manually.";
     }
+#endif
 }
 
 std::vector<NearbyServer> LanBrowser::servers() const {

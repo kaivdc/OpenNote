@@ -21,10 +21,17 @@ struct ServerConfig {
     std::string legacyOwner;
     unsigned sessionSeconds = 8 * 60 * 60;
 
-    std::filesystem::path backupStatusPath() const { return databasePath.string() + ".backup.json"; }
-    std::filesystem::path instanceLockPath() const { return databasePath.string() + ".lock"; }
+    std::filesystem::path backupStatusPath() const { return databaseSidecar(".backup.json"); }
+    std::filesystem::path instanceLockPath() const { return databaseSidecar(".lock"); }
     std::vector<std::filesystem::path> statePaths() const;
     std::optional<ServerEndpoint> shareEndpoint() const;
+
+private:
+    std::filesystem::path databaseSidecar(const char* suffix) const {
+        auto path = databasePath;
+        path += suffix;
+        return path;
+    }
 };
 
 struct ServerLaunch {
