@@ -4,6 +4,7 @@
 #include <string>
 
 #ifdef _WIN32
+#include <vector>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 using SocketHandle = SOCKET;
@@ -11,6 +12,13 @@ using SocketLength = int;
 inline constexpr SocketHandle InvalidSocket = INVALID_SOCKET;
 inline constexpr int ShutdownBoth = SD_BOTH;
 inline constexpr int ShutdownWrite = SD_SEND;
+
+struct LocalIpv4Address {
+    unsigned interfaceIndex;
+    in_addr address;
+    bool multicast;
+};
+std::vector<LocalIpv4Address> localIpv4Addresses();
 #else
 #include <arpa/inet.h>
 #include <netdb.h>

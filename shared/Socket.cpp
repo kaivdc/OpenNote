@@ -9,6 +9,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <iphlpapi.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -31,6 +32,35 @@ SocketRuntime::~SocketRuntime() {
     WSACleanup();
 #endif
 }
+
+#ifdef _WIN32
+std::vector<LocalIpv4Address> localIpv4Addresses() {
+    ULONG capacity = 15 * 1024;
+    std::vector<unsigned char> buffer(capacity);
+    constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    PIP_ADAPTER_ADDRESSES interfaces = nullptr;
+    for (int attempts = 0; attempts < 3; ++attempts) {
+        interfaces = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+        const auto result = GetAdaptersAddresses(AF_INET, flags, nullptr, interfaces, &capacity);
+        if (result == NO_ERROR) break;
+        if (result != ERROR_BUFFER_OVERFLOW || attempts == 2) return {};
+        buffer.resize(capacity);
+    }
+
+    std::vector<LocalIpv4Address> addresses;
+    for (const auto* adapter = interfaces; adapter; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (const auto* ip = adapter->FirstUnicastAddress; ip; ip = ip->Next) {
+            const auto* address = ip->Address.lpSockaddr;
+            if (!address || address->sa_family != AF_INET) continue;
+            const auto ipv4 = reinterpret_cast<const sockaddr_in*>(address)->sin_addr;
+            if (ipv4.s_addr == 0 || (ntohl(ipv4.s_addr) >> 24) == 127) continue;
+            addresses.push_back({adapter->IfIndex, ipv4, (adapter->Flags & IP_ADAPTER_NO_MULTICAST) == 0});
+        }
+    }
+    return addresses;
+}
+#endif
 
 Socket::~Socket() { reset(); }
 

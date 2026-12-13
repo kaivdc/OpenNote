@@ -657,18 +657,18 @@ int runServer(int argc, char* argv[]) {
     if (const auto sharing = config.shareEndpoint()) {
         logServerMessage("INFO", "Client connection address=" + endpointAddress(*sharing));
     }
-    DiscoveryProcess advertisement;
+    LanAdvertisement advertisement;
     if (!config.discoveryName.empty()) {
         if (isLoopbackAddress(config.listener.host)) {
             logServerMessage("WARN", "LAN discovery requires a board listener on a local-network interface");
-        } else if (!announceLan(advertisement, config.discoveryName, config.listener, config.advertisedEndpoint)) {
+        } else if (!advertisement.start(config.discoveryName, config.listener, config.advertisedEndpoint)) {
             logServerMessage("WARN", "LAN discovery could not start the local advertisement");
         }
     }
 
     int nextPeer = 1;
     while (!serverStopping) {
-        if (advertisement.reap()) logServerMessage("WARN", "The OpenNote LAN advertisement stopped");
+        if (advertisement.stopped()) logServerMessage("WARN", "The OpenNote LAN advertisement stopped");
         const int available = waitSocket(listener.get(), POLLIN, 250);
         if (available == 0 || (available < 0 && socketInterrupted(socketError()))) continue;
         if (available < 0) {

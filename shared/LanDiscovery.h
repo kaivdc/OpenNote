@@ -3,6 +3,7 @@
 #include "ServerEndpoint.h"
 
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,25 +12,24 @@ struct NearbyServer {
     ServerEndpoint endpoint;
 };
 
-class DiscoveryProcess {
+class LanAdvertisement {
 public:
-    DiscoveryProcess() = default;
-    ~DiscoveryProcess() { stop(); }
-    DiscoveryProcess(const DiscoveryProcess&) = delete;
-    DiscoveryProcess& operator=(const DiscoveryProcess&) = delete;
-    bool start(const std::vector<std::string>& arguments, bool capture);
+    LanAdvertisement();
+    ~LanAdvertisement();
+    bool start(const std::string& name, const ServerEndpoint& listener,
+               const std::optional<ServerEndpoint>& advertised);
     void stop();
-    bool reap();
-    int pipe() const { return pipe_; }
-    bool running() const { return child_ > 0; }
+    bool stopped();
 
 private:
-    int child_ = -1;
-    int pipe_ = -1;
+    struct Provider;
+    std::unique_ptr<Provider> provider_;
 };
 
 class LanBrowser {
 public:
+    LanBrowser();
+    ~LanBrowser();
     void show(bool visible);
     void update();
     std::vector<NearbyServer> servers() const;
@@ -42,12 +42,14 @@ private:
         std::string serviceHost;
     };
 
-    DiscoveryProcess process_;
+    bool setVisible(bool visible);
+    bool remember(const std::string& key, std::string name, std::string_view serviceHost, std::string address,
+                  std::uint16_t port, std::string_view version, std::string_view transport,
+                  std::string_view bind, std::string_view tlsHost);
+
     std::map<std::string, Advertisement> records_;
-    std::string pending_;
     std::string error_;
     bool visible_ = false;
+    struct Provider;
+    std::unique_ptr<Provider> provider_;
 };
-
-bool announceLan(DiscoveryProcess& process, const std::string& name, const ServerEndpoint& listener,
-                 const std::optional<ServerEndpoint>& advertised);

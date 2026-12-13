@@ -63,12 +63,14 @@ target_include_directories(OpenNoteClient PRIVATE imgui imgui/backends third_par
 target_link_libraries(OpenNoteClient PRIVATE opennote_shared glfw OpenGL::GL ${CMAKE_DL_LIBS})
 
 if(WIN32)
+    target_sources(opennote_shared PRIVATE shared/LanDiscoveryWindows.cpp)
     target_compile_definitions(opennote_shared PUBLIC
         WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00
     )
-    target_link_libraries(opennote_shared PUBLIC ws2_32)
-    target_link_libraries(OpenNoteServer PRIVATE iphlpapi)
+    target_link_libraries(opennote_shared PUBLIC ws2_32 iphlpapi dnsapi)
     target_link_libraries(OpenNoteClient PRIVATE ole32 shell32 uuid)
+else()
+    target_sources(opennote_shared PRIVATE shared/LanDiscoveryPosix.cpp)
 endif()
 if(MINGW)
     target_link_options(OpenNoteServer PRIVATE -municode -static-libgcc -static-libstdc++)

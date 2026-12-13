@@ -13,7 +13,6 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#include <iphlpapi.h>
 #else
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -151,41 +150,25 @@ std::optional<ServerEndpoint> ServerConfig::shareEndpoint() const {
     if (advertisedEndpoint) return advertisedEndpoint;
     if (listener.host != "0.0.0.0") return listener;
 
-    const auto endpointFor = [&](const sockaddr* address) -> std::optional<ServerEndpoint> {
-        if (!address || address->sa_family != AF_INET) return std::nullopt;
-        const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(address);
-        const auto bits = ntohl(ipv4->sin_addr.s_addr);
+    const auto endpointFor = [&](const in_addr& ipv4) -> std::optional<ServerEndpoint> {
+        const auto bits = ntohl(ipv4.s_addr);
         if (bits == 0 || bits >> 24 == 127) return std::nullopt;
         char host[INET_ADDRSTRLEN];
-        if (!inet_ntop(AF_INET, &ipv4->sin_addr, host, sizeof(host))) return std::nullopt;
+        if (!inet_ntop(AF_INET, &ipv4, host, sizeof(host))) return std::nullopt;
         return ServerEndpoint{host, listener.port, listener.tls};
     };
 
 #ifdef _WIN32
-    ULONG capacity = 15 * 1024;
-    std::vector<unsigned char> buffer(capacity);
-    constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    PIP_ADAPTER_ADDRESSES interfaces = nullptr;
-    for (int attempts = 0; attempts < 3; ++attempts) {
-        interfaces = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
-        const auto result = GetAdaptersAddresses(AF_INET, flags, nullptr, interfaces, &capacity);
-        if (result == NO_ERROR) break;
-        if (result != ERROR_BUFFER_OVERFLOW || attempts == 2) return std::nullopt;
-        buffer.resize(capacity);
-    }
-    for (const auto* adapter = interfaces; adapter; adapter = adapter->Next) {
-        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        for (const auto* ip = adapter->FirstUnicastAddress; ip; ip = ip->Next) {
-            if (auto found = endpointFor(ip->Address.lpSockaddr)) return found;
-        }
-    }
+    for (const auto& address : localIpv4Addresses())
+        if (auto found = endpointFor(address.address)) return found;
 #else
     ifaddrs* interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0) return std::nullopt;
     const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> owned(interfaces, freeifaddrs);
     for (const ifaddrs* current = interfaces; current; current = current->ifa_next) {
         if (!(current->ifa_flags & IFF_UP) || (current->ifa_flags & IFF_LOOPBACK)) continue;
-        if (auto found = endpointFor(current->ifa_addr)) return found;
+        if (!current->ifa_addr || current->ifa_addr->sa_family != AF_INET) continue;
+        if (auto found = endpointFor(reinterpret_cast<const sockaddr_in*>(current->ifa_addr)->sin_addr)) return found;
     }
 #endif
     return std::nullopt;

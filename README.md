@@ -52,7 +52,7 @@ cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_P
 cmake --build build/windows
 ```
 
-The build produces `OpenNoteServer.exe` and `OpenNoteClient.exe` in `build/windows`. Run the server from a terminal and enter its host and port in the desktop client. The client needs an OpenGL 3.3 driver. On Windows, enter endpoints manually.
+The build produces `OpenNoteServer.exe` and `OpenNoteClient.exe` in `build/windows`. Run the server from a terminal and connect from the desktop client. The client needs an OpenGL 3.3 driver.
 
 To create the portable Windows download, run `bash packaging/windows/package.sh build/windows` from the same shell. Extract `opennote-windows-x64.zip` into a folder, then run `Start-OpenNote-Server.cmd` and open `OpenNoteClient.exe`. The archive includes the application DLLs, so the extracted app runs on Windows x64 without MSYS2. [Windows releases](https://github.com/kaivdc/OpenNote/releases)
 
@@ -95,6 +95,8 @@ The server defaults to the loopback address `127.0.0.1`. For a trusted LAN, expl
 ```sh
 ./OpenNoteServer --trusted-lan 5432 0.0.0.0
 ```
+
+To enable discovery, set `discovery.display_name` in the server configuration and bind the board listener to the LAN. Select **Nearby servers** on the desktop Connect screen. Windows uses the system DNS-SD provider and Linux uses Avahi. Both share the same OpenNote service type. Manual host and port entry remains available.
 
 For authenticated access, configure a TLS listener and provision accounts on the server. On the Connect screen, select **Secure connection** and enter your account and password. The packaged guide covers TLS, local discovery, and browser links. [Set up secure access](packaging/linux/README.md#authenticated-board-access)
 
