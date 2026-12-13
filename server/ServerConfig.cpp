@@ -57,7 +57,19 @@ void applyConfig(ServerConfig& config, const fs::path& filePath) {
     if (data.contains("status_path")) config.statusPath = readPath(data, "status_path", base, true);
 
     if (data.contains("tls") && !data.at("tls").is_null()) {
-        throw std::runtime_error("This server build does not support TLS.");
+        const auto& tls = data.at("tls");
+        config.tlsCertificate = readPath(tls, "certificate", base, false);
+        config.tlsPrivateKey = readPath(tls, "private_key", base, false);
+        config.listener.tls = true;
+    }
+    config.legacyOwner = data.value("legacy_owner", std::string{});
+    if (data.contains("session_seconds")) {
+        const auto& seconds = data.at("session_seconds");
+        if (!seconds.is_number_integer() || seconds.get<std::uint64_t>() < 5 ||
+            seconds.get<std::uint64_t>() > 86400) {
+            throw std::runtime_error("session_seconds must be an integer from 5 to 86400.");
+        }
+        config.sessionSeconds = seconds.get<unsigned>();
     }
 
     if (data.contains("advertised_host")) {
@@ -101,6 +113,9 @@ void checkStatePaths(ServerConfig& config) {
     for (const auto& path : config.statePaths()) {
         if (path.empty()) continue;
         const auto canonical = fs::weakly_canonical(path);
+        if (overlaps(canonical, config.tlsCertificate) || overlaps(canonical, config.tlsPrivateKey)) {
+            throw std::runtime_error("TLS credential files must be outside the server state, log and status paths.");
+        }
         for (const auto& existing : unique) {
             if (overlaps(canonical, existing)) {
                 throw std::runtime_error("Server state, log and status paths must be separate files.");
@@ -158,6 +173,12 @@ ServerLaunch parseServerLaunch(int argc, char* argv[]) {
         }
         if (argument == "--trusted-lan") {
             trustedLanFlag = true;
+        } else if (argument == "--add-user") {
+            if (++i == argc || std::string_view(argv[i]).starts_with("--") || *argv[i] == '\0' ||
+                !launch.addUser.empty()) {
+                throw std::runtime_error("--add-user requires one account name.");
+            }
+            launch.addUser = argv[i];
         } else if (argument == "--config" || argument == "--backup") {
             if (++i == argc || std::string_view(argv[i]).starts_with("--") || *argv[i] == '\0') {
                 throw std::runtime_error(std::string(argument) + " requires a file path.");
@@ -173,6 +194,9 @@ ServerLaunch parseServerLaunch(int argc, char* argv[]) {
     }
 
     auto& config = launch.config;
+    if (!launch.addUser.empty() && !launch.backupDestination.empty()) {
+        throw std::runtime_error("Choose either an account operation or a backup.");
+    }
     if (!configPath.empty()) applyConfig(config, configPath);
     if (positional.size() > 2) throw std::runtime_error("Supply at most a port and listen address.");
     if (!positional.empty()) {
@@ -188,7 +212,7 @@ ServerLaunch parseServerLaunch(int argc, char* argv[]) {
         config.advertisedEndpoint->port = config.listener.port;
     }
     config.trustedLan = config.trustedLan || trustedLanFlag;
-    if (launch.backupDestination.empty() &&
+    if (launch.backupDestination.empty() && launch.addUser.empty() && !config.listener.tls &&
         !isLoopbackAddress(config.listener.host) && !config.trustedLan) {
         throw std::runtime_error("Set --trusted-lan or trusted_lan in the configuration to listen off loopback.");
     }

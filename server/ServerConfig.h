@@ -16,6 +16,11 @@ struct ServerConfig {
     std::filesystem::path databasePath = "opennote.db";
     std::filesystem::path logPath = "opennote.log";
     std::filesystem::path statusPath;
+    std::filesystem::path tlsCertificate;
+    std::filesystem::path tlsPrivateKey;
+    std::string legacyOwner;
+    unsigned sessionSeconds = 8 * 60 * 60;
+
     std::filesystem::path backupStatusPath() const { return databasePath.string() + ".backup.json"; }
     std::filesystem::path instanceLockPath() const { return databasePath.string() + ".lock"; }
     std::vector<std::filesystem::path> statePaths() const;
@@ -25,6 +30,7 @@ struct ServerConfig {
 struct ServerLaunch {
     ServerConfig config;
     std::filesystem::path backupDestination;
+    std::string addUser;
     bool help = false;
 };
 

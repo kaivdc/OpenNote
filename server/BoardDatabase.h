@@ -18,13 +18,14 @@ public:
     // Opens the database file at the provided path
     bool open(const std::string& databasePath);
     // Creates the tables and indexes used by board persistence
-    bool initialize();
+    bool initialize(bool uniqueNames = true);
     // Reserves the next board ID without reusing deleted IDs
     bool getNextBoardID(uint32_t& boardID);
     // Loads a saved board and reports whether a row was found
     bool loadBoard(uint32_t boardID, BoardState& board, bool& found);
     // Saves a board and its objects in one transaction
-    bool saveBoard(BoardState& board, bool updateEditDate = true);
+    bool saveBoard(BoardState& board, bool updateEditDate = true, std::int64_t newOwner = 0);
+    sqlite3* accessConnection() const { return database; }
     // Loads saved board names, IDs, and dates into an ordered map
     bool listBoards(BoardList& boardList);
     std::optional<std::size_t> savedBoardCount();

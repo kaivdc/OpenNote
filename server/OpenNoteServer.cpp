@@ -7,7 +7,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
-#include <atomic>
 #include <iostream>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -33,8 +32,10 @@
 #include <unordered_map>
 #include <nlohmann/json.hpp>
 
+#include "AccessStore.h"
 #include "AdminServer.h"
 #include "AtomicFile.h"
+#include "ServerAccess.h"
 #include "BoardStructs.h"
 #include "ServerBackup.h"
 #include "ServerConfig.h"
@@ -60,6 +61,9 @@ unordered_map<uint32_t, BoardState> activeBoards; // Maps boardID to boardState 
 unordered_map<int, uint32_t> clientBoardMap; // Maps socket identifier to a active boardID
 unordered_map<int, vector<json>> activeSelections; // Maps each client to the objects they have selected
 BoardDatabase boardDatabase;
+std::unique_ptr<AccessStore> accessStore;
+std::unique_ptr<ServerAccess> serverAccess;
+TlsContext serverTls;
 std::atomic_bool boardsHealthy{true};
 mutex stateMutex;
 mutex eventDispatchMutex;
@@ -71,6 +75,10 @@ struct OutboundPacket {
 };
 
 struct ClientOutboundQueue {
+    ClientOutboundQueue(int socket, string peer) : transport(socket), address(std::move(peer)) {}
+    PacketTransport transport;
+    const string address;
+    std::atomic<std::time_t> expires{0};
     mutex queueMutex;
     condition_variable ready;
     condition_variable empty;
@@ -105,7 +113,8 @@ void finishClientThread();
 bool saveActiveBoards(const string& saveReason);
 void autoSaveBoards(const ServerConfig& config);
 void stopAutoSave();
-bool readExact(int sock, char* buffer, size_t bytesToRead, int timeoutSeconds);
+BoardRole permissionFor(int socket, uint32_t board);
+void handleAccessCommand(int socket, OpCode operation, const string& payload);
 bool sendPacket(int sock, uint8_t msgType, const std::string& payloadStr);
 void sendError(int sock, int errCode, const std::string& errorMsg, const string& requestType,
                const json& extraDetails = json::object());
@@ -141,6 +150,12 @@ string opcodeName(uint8_t msgType) {
         case OpCode::CREATE_BOARD: return "CREATE_BOARD";
         case OpCode::DELETE_BOARD: return "DELETE_BOARD";
         case OpCode::OBJECT_SELECTION: return "OBJECT_SELECTION";
+        case OpCode::HELLO: return "HELLO";
+        case OpCode::LOGIN: return "LOGIN";
+        case OpCode::ISSUE_INVITE: return "ISSUE_INVITE";
+        case OpCode::REDEEM_INVITE: return "REDEEM_INVITE";
+        case OpCode::REVOKE_INVITE: return "REVOKE_INVITE";
+        case OpCode::SET_BOARD_MEMBER: return "SET_BOARD_MEMBER";
     }
     return "UNKNOWN";
 }
@@ -151,218 +166,150 @@ void stopServer(int signalNumber) {
     serverStopping = 1;
 }
 
-// Reads packets from one client and dispatches each request
-void ChildThread(long childSocket)
-{
-    shared_ptr<ClientOutboundQueue> outboundQueue;
-    {
-        lock_guard<mutex> lock(clientSocketsMutex);
-        auto client = activeClients.find(childSocket);
-        if (client != activeClients.end()) outboundQueue = client->second;
+using NetworkClock = PacketTransport::Clock;
+
+NetworkClock::time_point networkDeadline(const ClientOutboundQueue& queue, int seconds) {
+    const auto expires = queue.expires.load();
+    const auto duration = expires ? std::min<std::time_t>(seconds, std::max<std::time_t>(0, expires - std::time(nullptr)))
+                                  : seconds;
+    return NetworkClock::now() + chrono::seconds(duration);
+}
+
+void dispatchRequest(int socket, OpCode operation, const string& payload) {
+    switch (operation) {
+        case OpCode::HEARTBEAT:
+            logServerMessage("INFO", "clientSocket=" + to_string(socket) + " request=HEARTBEAT outcome=received");
+            break;
+        case OpCode::ERROR: {
+            const json report = json::parse(payload, nullptr, false);
+            const auto unknown = report.is_object() && report.contains("unknownOpcode") &&
+                report["unknownOpcode"].is_number_integer() ? report["unknownOpcode"].dump() : "unknown";
+            logServerMessage("WARN", "clientSocket=" + to_string(socket) +
+                             " request=ERROR outcome=client_reported_unknown_opcode opcode=" + unknown);
+            break;
+        }
+        case OpCode::MOVE_CARD:
+        case OpCode::EDIT_CARD_CONTENT:
+        case OpCode::CREATE_CARD:
+        case OpCode::DELETE_CARD:
+        case OpCode::CREATE_CONNECTOR:
+        case OpCode::EDIT_CONNECTOR:
+        case OpCode::DELETE_CONNECTOR:
+        case OpCode::DELETE_OBJECTS:
+        case OpCode::EDIT_BOARD_THEME:
+        case OpCode::BRING_CARD_TO_FRONT:
+            handleBoardCommand(socket, operation, payload);
+            break;
+        case OpCode::OBJECT_SELECTION: handleObjectSelection(socket, payload); break;
+        case OpCode::SYNC_BOARD: handleSyncBoard(socket, payload); break;
+        case OpCode::SAVE_BOARD: handleSaveBoard(socket, payload); break;
+        case OpCode::LIST_BOARDS: handleListBoards(socket, payload); break;
+        case OpCode::CREATE_BOARD: handleCreateBoard(socket, payload); break;
+        case OpCode::DELETE_BOARD: handleDeleteBoard(socket, payload); break;
+        case OpCode::ISSUE_INVITE:
+        case OpCode::REDEEM_INVITE:
+        case OpCode::REVOKE_INVITE:
+        case OpCode::SET_BOARD_MEMBER:
+            handleAccessCommand(socket, operation, payload);
+            break;
+        default:
+            sendError(socket, 400, "Unknown opcode " + to_string(static_cast<uint8_t>(operation)) + ".", "UNKNOWN");
     }
-    if (!outboundQueue) {
+}
+
+void ChildThread(long childSocket) {
+    shared_ptr<ClientOutboundQueue> queue;
+    {
+        lock_guard lock(clientSocketsMutex);
+        const auto client = activeClients.find(childSocket);
+        if (client != activeClients.end()) queue = client->second;
+    }
+    if (!queue) {
         close(childSocket);
         finishClientThread();
         return;
     }
 
-    thread sendThread;
+    if (serverAccess) {
+        string error;
+        if (!queue->transport.startTls(serverTls, true, {}, NetworkClock::now() + chrono::seconds(8), error) ||
+            !serverAccess->authenticate(queue->transport, queue->address)) {
+            logServerMessage("INFO", "clientSocket=" + to_string(childSocket) + " event=connection_ended reason=secure_setup");
+            closeClientSocket(childSocket);
+            finishClientThread();
+            return;
+        }
+        queue->expires = serverAccess->session(childSocket).expires;
+        if (queue->expires == 0) {
+            closeClientSocket(childSocket);
+            finishClientThread();
+            return;
+        }
+    }
+
+    thread writer;
     try {
-        sendThread = thread(sendQueuedPackets, childSocket, outboundQueue);
+        writer = thread(sendQueuedPackets, childSocket, queue);
     } catch (const system_error& error) {
-        logServerMessage("ERROR", string("Client send thread creation failed: ") + error.what());
-        cleanupClientSession(childSocket, "send_thread_creation_failed");
-        stopOutboundQueue(childSocket);
+        logServerMessage("ERROR", string("Could not start the client writer: ") + error.what());
         closeClientSocket(childSocket);
         finishClientThread();
         return;
     }
 
-    string disconnectReason = "connection_closed";
-    char headerBuf[5];
-    while (1)
-    {
-        // handle data from a client
-        if (!readExact(childSocket, headerBuf, 5, CLIENT_IDLE_TIMEOUT_SECONDS)) {
-            logServerMessage("INFO", "clientSocket=" + to_string(childSocket) + " event=connection_ended reason=header_read_failed_or_idle_timeout");
-            break;
-        }
-        else
-        {
-            uint8_t msgType = static_cast<uint8_t>(headerBuf[0]);
-
-            uint32_t networkLen;
-            memcpy(&networkLen, &headerBuf[1], 4);
-            // network to host
-            uint32_t payloadLen = ntohl(networkLen);
-
-            if(payloadLen > MAX_PACKET_PAYLOAD_BYTES)
-            {
-                sendError(childSocket, 413, "Packet payload exceeds 10 MB.", opcodeName(msgType));
-                waitForOutboundQueue(outboundQueue);
+    string reason = "connection_closed";
+    auto window = NetworkClock::now();
+    unsigned requests = 0;
+    try {
+        while (true) {
+            uint8_t opcode;
+            uint32_t size;
+            if (!queue->transport.readHeader(opcode, size, networkDeadline(*queue, CLIENT_IDLE_TIMEOUT_SECONDS))) {
+                logServerMessage("INFO", "clientSocket=" + to_string(childSocket) +
+                                 " event=connection_ended reason=header_read_failed_or_idle_timeout");
                 break;
             }
-            else
-            {
-                vector<char> payloadBuf(payloadLen);
-                if(payloadLen > 0 && !readExact(childSocket, payloadBuf.data(), payloadLen, PACKET_READ_TIMEOUT_SECONDS)) {
-                    logServerMessage("WARN", "clientSocket=" + to_string(childSocket) + " request=" + opcodeName(msgType) + " outcome=rejected reason=payload_read_failed_or_timeout");
+            if (size > MAX_PACKET_PAYLOAD_BYTES) {
+                sendError(childSocket, 413, "Packet payload exceeds 10 MB.", opcodeName(opcode));
+                waitForOutboundQueue(queue);
+                break;
+            }
+            if (serverAccess) {
+                const auto now = NetworkClock::now();
+                if (now - window >= chrono::seconds(1)) {
+                    requests = 0;
+                    window = now;
+                }
+                if (++requests > 120) {
+                    sendError(childSocket, 429, "Too many requests from this session.", opcodeName(opcode));
+                    waitForOutboundQueue(queue);
                     break;
                 }
-                else
-                {
-                    string payloadStr(payloadBuf.begin(), payloadBuf.end());
-
-                    bool disconnectRequested = false;
-                    switch (msgType) {
-                        case static_cast<uint8_t>(OpCode::HEARTBEAT): // HEARTBEAT (ping/pong)
-                        {
-                            logServerMessage("INFO", "clientSocket=" + to_string(childSocket) + " request=HEARTBEAT outcome=received");
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::ERROR): // ERROR
-                        {
-                            const json errorReport = json::parse(payloadStr, nullptr, false);
-                            string unknownOpcode = "unknown";
-                            if (errorReport.is_object() && errorReport.contains("unknownOpcode") &&
-                                (errorReport["unknownOpcode"].is_number_integer() ||
-                                 errorReport["unknownOpcode"].is_number_unsigned())) {
-                                unknownOpcode = errorReport["unknownOpcode"].dump();
-                            }
-                            logServerMessage("WARN", "clientSocket=" + to_string(childSocket) +
-                                             " request=ERROR outcome=client_reported_unknown_opcode opcode=" + unknownOpcode);
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::MOVE_CARD): // MOVE_CARD
-                        case static_cast<uint8_t>(OpCode::EDIT_CARD_CONTENT): // EDIT_CARD_CONTENT
-                        case static_cast<uint8_t>(OpCode::CREATE_CARD): // CREATE_CARD
-                        case static_cast<uint8_t>(OpCode::DELETE_CARD): // DELETE_CARD
-                        case static_cast<uint8_t>(OpCode::CREATE_CONNECTOR): // CREATE_CONNECTOR
-                        case static_cast<uint8_t>(OpCode::EDIT_CONNECTOR): // EDIT_CONNECTOR
-                        case static_cast<uint8_t>(OpCode::DELETE_CONNECTOR): // DELETE_CONNECTOR
-                        case static_cast<uint8_t>(OpCode::DELETE_OBJECTS):
-                        case static_cast<uint8_t>(OpCode::EDIT_BOARD_THEME):
-                        case static_cast<uint8_t>(OpCode::BRING_CARD_TO_FRONT):
-                        {
-                            handleBoardCommand(childSocket, static_cast<OpCode>(msgType), payloadStr);
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::OBJECT_SELECTION):
-                        {
-                            handleObjectSelection(childSocket, payloadStr);
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::SYNC_BOARD): // SYNC_BOARD
-                        {
-                            handleSyncBoard(childSocket, payloadStr);
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::SAVE_BOARD): // SAVE_BOARD
-                        {
-                            handleSaveBoard(childSocket, payloadStr);
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::LIST_BOARDS): // LIST_BOARDS
-                        {
-                            handleListBoards(childSocket, payloadStr);
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::CREATE_BOARD): // CREATE_BOARD
-                        {
-                            handleCreateBoard(childSocket, payloadStr);
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::DELETE_BOARD): // DELETE_BOARD
-                        {
-                            handleDeleteBoard(childSocket, payloadStr);
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::DISCONNECT): // DISCONNECT
-                        {
-                            logServerMessage("INFO", "clientSocket=" + to_string(childSocket) + " request=DISCONNECT outcome=received");
-                            disconnectReason = "client_request";
-                            disconnectRequested = true;
-                            break;
-                        }
-                        default:
-                        {
-                            sendError(childSocket, 400, "Unknown opcode " + to_string(msgType) + ".", "UNKNOWN");
-                            break;
-                        }
-                    }
-                    if (disconnectRequested) break;
-                }
             }
+            string body;
+            if (!queue->transport.readBody(body, size, networkDeadline(*queue, PACKET_READ_TIMEOUT_SECONDS))) {
+                logServerMessage("WARN", "clientSocket=" + to_string(childSocket) + " request=" + opcodeName(opcode) +
+                                 " outcome=rejected reason=payload_read_failed_or_timeout");
+                break;
+            }
+            const auto operation = static_cast<OpCode>(opcode);
+            if (operation == OpCode::DISCONNECT) {
+                logServerMessage("INFO", "clientSocket=" + to_string(childSocket) + " request=DISCONNECT outcome=received");
+                reason = "client_request";
+                break;
+            }
+            dispatchRequest(childSocket, operation, body);
         }
+    } catch (const std::exception&) {
+        sendError(childSocket, 500, "Could not process the board request.", "REQUEST");
+        waitForOutboundQueue(queue);
     }
 
-    cleanupClientSession(childSocket, disconnectReason);
+    cleanupClientSession(childSocket, reason);
     stopOutboundQueue(childSocket);
-    if (sendThread.joinable()) sendThread.join();
+    writer.join();
     closeClientSocket(childSocket);
     finishClientThread();
-}
-
-// Reads the requested number of bytes before the time limit
-bool readExact(int sock, char* buffer, size_t bytesToRead, int timeoutSeconds) {
-    const auto deadline = chrono::steady_clock::now() + chrono::seconds(timeoutSeconds);
-    size_t bytesRead = 0;
-    while (bytesRead < bytesToRead) {
-        const auto remaining = chrono::duration_cast<chrono::milliseconds>(deadline - chrono::steady_clock::now());
-        if (remaining.count() <= 0) return false;
-
-        pollfd socketState{};
-        socketState.fd = sock;
-        socketState.events = POLLIN;
-        const int pollResult = poll(&socketState, 1, static_cast<int>(remaining.count()));
-        if (pollResult < 0 && errno == EINTR) continue;
-        if (pollResult <= 0) return false;
-
-        const ssize_t result = recv(sock, buffer + bytesRead, bytesToRead - bytesRead, MSG_DONTWAIT);
-        if (result < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (result <= 0) return false;
-        bytesRead += static_cast<size_t>(result);
-    }
-    return true;
-}
-
-// Sends every byte in a buffer before the time limit
-bool sendAll(int sock, const char* buffer, size_t bytesToSend,
-             const chrono::steady_clock::time_point& deadline) {
-    size_t bytesSent = 0;
-    while (bytesSent < bytesToSend) {
-        const auto remaining = chrono::duration_cast<chrono::milliseconds>(deadline - chrono::steady_clock::now());
-        if (remaining.count() <= 0) return false;
-
-        pollfd socketState{};
-        socketState.fd = sock;
-        socketState.events = POLLOUT;
-        const int pollResult = poll(&socketState, 1, static_cast<int>(remaining.count()));
-        if (pollResult < 0 && errno == EINTR) continue;
-        if (pollResult <= 0) return false;
-
-#ifdef MSG_NOSIGNAL
-        constexpr int sendFlags = MSG_NOSIGNAL | MSG_DONTWAIT;
-#else
-        constexpr int sendFlags = MSG_DONTWAIT;
-#endif
-        const ssize_t result = send(sock, buffer + bytesSent, bytesToSend - bytesSent, sendFlags);
-        if (result < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-        if (result <= 0) return false;
-        bytesSent += static_cast<size_t>(result);
-    }
-    return true;
-}
-
-// Writes one framed packet with a time limit
-bool writePacket(int sock, uint8_t opcode, const string& payload) {
-    char header[5];
-    header[0] = static_cast<char>(opcode);
-    const uint32_t networkLength = htonl(static_cast<uint32_t>(payload.size()));
-    memcpy(&header[1], &networkLength, sizeof(networkLength));
-    const auto deadline = chrono::steady_clock::now() + chrono::seconds(PACKET_WRITE_TIMEOUT_SECONDS);
-    return sendAll(sock, header, sizeof(header), deadline) &&
-           (payload.empty() || sendAll(sock, payload.data(), payload.size(), deadline));
 }
 
 // Adds one packet to a client queue without waiting for the socket
@@ -407,7 +354,8 @@ void sendQueuedPackets(int clientSocket, const shared_ptr<ClientOutboundQueue>& 
             outboundQueue->packetsInFlight++;
         }
 
-        const bool sent = writePacket(clientSocket, packet.opcode, packet.payload);
+        const bool sent = outboundQueue->transport.writeFrame(
+            packet.opcode, packet.payload, networkDeadline(*outboundQueue, PACKET_WRITE_TIMEOUT_SECONDS));
         {
             lock_guard<mutex> lock(outboundQueue->queueMutex);
             outboundQueue->packetsInFlight--;
@@ -462,6 +410,7 @@ void waitForOutboundQueue(const shared_ptr<ClientOutboundQueue>& outboundQueue) 
 
 // Closes a client socket after its writer has stopped
 void closeClientSocket(int clientSocket) {
+    if (serverAccess) serverAccess->forget(clientSocket);
     lock_guard<mutex> lock(clientSocketsMutex);
     activeClients.erase(clientSocket);
     close(clientSocket);
@@ -568,7 +517,8 @@ int main(int argc, char* argv[]) {
     }
     if (launch.help) {
         std::cout << "Usage: OpenNoteServer [--config FILE] [--trusted-lan] [PORT [LISTEN_ADDRESS]]\n"
-                     "       OpenNoteServer [--config FILE] --backup FILE\n";
+                     "       OpenNoteServer [--config FILE] --backup FILE\n"
+                     "       OpenNoteServer [--config FILE] --add-user NAME\n";
         return 0;
     }
 
@@ -593,7 +543,29 @@ int main(int argc, char* argv[]) {
     }
 
     logServerMessage("INFO", "Server starting port=" + to_string(config.listener.port));
-    if (!boardDatabase.open(config.databasePath.string()) || !boardDatabase.initialize()) return 1;
+    if (!boardDatabase.open(config.databasePath.string())) return 1;
+    try {
+        accessStore = std::make_unique<AccessStore>(boardDatabase.accessConnection());
+        const bool protectedDatabase = accessStore->activated();
+        if (protectedDatabase && !config.listener.tls && launch.addUser.empty()) {
+            throw std::runtime_error("This database requires a TLS listener and authenticated sessions.");
+        }
+        if (!boardDatabase.initialize(!protectedDatabase)) return 1;
+        if (!launch.addUser.empty()) {
+            auto password = readOperatorPassword();
+            accessStore->addAccount(launch.addUser, password);
+            logServerMessage("INFO", "Account created.");
+            return 0;
+        }
+        if (config.listener.tls) {
+            serverTls = serverTlsContext(config.tlsCertificate.string(), config.tlsPrivateKey.string());
+            accessStore->activate(config.legacyOwner);
+            serverAccess = std::make_unique<ServerAccess>(*accessStore, stateMutex, config.sessionSeconds);
+        }
+    } catch (const std::exception& error) {
+        logServerMessage("ERROR", error.what());
+        return 1;
+    }
     logServerMessage("INFO", "Board database ready");
 
     listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -681,7 +653,7 @@ int main(int argc, char* argv[]) {
                 close(client);
                 continue;
             }
-            activeClients.emplace(client, make_shared<ClientOutboundQueue>());
+            activeClients.emplace(client, make_shared<ClientOutboundQueue>(client, remoteHost));
         }
         logServerMessage("INFO", "clientSocket=" + to_string(client) + " event=connected address=" + remoteHost);
 
@@ -729,6 +701,66 @@ BoardState* getBoardForSocketLocked(int clientSocket) {
     return &(boardIt->second);
 }
 
+BoardRole permissionFor(int socket, uint32_t board) {
+    if (!serverAccess) return BoardRole::Owner;
+    const auto account = serverAccess->session(socket).account;
+    return account ? accessStore->role(board, account.id) : BoardRole::None;
+}
+
+void handleAccessCommand(int socket, OpCode operation, const string& payload) {
+    const auto name = opcodeName(static_cast<uint8_t>(operation));
+    if (!serverAccess) return sendError(socket, 403, "This request requires authenticated mode.", name);
+    try {
+        const auto input = json::parse(payload);
+        if (!input.is_object()) throw AccessError(400, "Expected an access request object.");
+        lock_guard eventLock(eventDispatchMutex);
+        lock_guard lock(stateMutex);
+        const auto account = serverAccess->session(socket).account;
+        if (!account) throw AccessError(401, "The session has expired.");
+
+        json output;
+        if (operation == OpCode::REDEEM_INVITE) {
+            output = {{"boardID", accessStore->redeemInvite(account.id, input.at("code").get<string>())}};
+        } else {
+            const auto board = input.value("boardID", 0u);
+            if (permissionFor(socket, board) != BoardRole::Owner) {
+                throw AccessError(403, "Only a board owner can manage access.");
+            }
+            if (operation == OpCode::ISSUE_INVITE) {
+                const auto seconds = input.value("lifetime", 86400u);
+                const auto invite = accessStore->issueInvite(board, boardRole(input.at("role").get<string>()), seconds);
+                output = {{"boardID", board}, {"inviteID", invite.id}, {"code", invite.code}, {"expires_at", invite.expires}};
+            } else if (operation == OpCode::REVOKE_INVITE) {
+                const auto id = input.at("inviteID").get<int64_t>();
+                accessStore->revokeInvite(board, id);
+                output = {{"boardID", board}, {"inviteID", id}, {"revoked", true}};
+            } else {
+                const auto target = accessStore->findAccount(input.at("name").get<string>());
+                if (!target) throw AccessError(404, "Account unavailable.");
+                const auto name = input.at("role").get<string>();
+                const auto role = boardRole(name);
+                if (role == BoardRole::None && name != "none") throw AccessError(400, "Unknown board role.");
+                const auto previous = accessStore->role(board, target.id);
+                accessStore->setMember(board, target.id, role);
+                if (previous != role) {
+                    const auto active = activeBoards.find(board);
+                    if (active != activeBoards.end()) {
+                        for (int peer : active->second.connectedClients) {
+                            if (serverAccess->session(peer).account.id == target.id) stopOutboundQueue(peer);
+                        }
+                    }
+                }
+                output = {{"boardID", board}, {"name", target.name}, {"role", roleName(role)}};
+            }
+        }
+        sendPacket(socket, static_cast<uint8_t>(operation), output.dump());
+    } catch (const AccessError& error) {
+        sendError(socket, error.status, error.what(), name);
+    } catch (const json::exception&) {
+        sendError(socket, 400, "Invalid access request.", name);
+    }
+}
+
 // Sends a packet to selected clients, optionally including the sender
 void broadcastToClients(const vector<int>& clients, int senderSocket, uint8_t msgType, const string& payloadStr, bool includeSender) {
     for (int clientSocket : clients) {
@@ -755,6 +787,10 @@ void handleBoardCommand(int clientSocket, OpCode opcode, const string& payloadSt
             BoardState* board = getBoardForSocketLocked(clientSocket);
             if (board) {
                 boardID = board->boardID;
+                if (permissionFor(clientSocket, boardID) < BoardRole::Editor) {
+                    sendError(clientSocket, 403, "This board requires editor access.", opcodeName(static_cast<uint8_t>(opcode)));
+                    return;
+                }
                 BoardState previousBoard = *board;
                 result = ServerBoardCommandProcessor::process(*board, opcode, payloadStr, clientSocket);
                 if (result.success) {
@@ -764,8 +800,15 @@ void handleBoardCommand(int clientSocket, OpCode opcode, const string& payloadSt
                     eventPayload["revision"] = board->revision;
                     result.updatePayload = eventPayload.dump();
 
+                    std::size_t mediaBytes = 0;
+                    if (serverAccess) {
+                        for (const auto& [id, card] : board->cards) mediaBytes += card.mediaURL.size();
+                    }
                     const string snapshot = ServerBoardCommandProcessor::boardSnapshotToJSON(*board).dump();
-                    if (snapshot.size() > MAX_PACKET_PAYLOAD_BYTES ||
+                    if (mediaBytes > 9 * 1024 * 1024) {
+                        *board = std::move(previousBoard);
+                        result = {false, 413, "Board attachments exceed the 9 MiB encoded media limit.", string{}, string{}};
+                    } else if (snapshot.size() > MAX_PACKET_PAYLOAD_BYTES ||
                         result.updatePayload.size() > MAX_PACKET_PAYLOAD_BYTES) {
                         *board = std::move(previousBoard);
                         result = {false, 413, "Board exceeds the 10 MiB snapshot limit.", string{}, string{}};
@@ -869,8 +912,8 @@ void handleObjectSelection(int clientSocket, const string& payloadStr) {
         {
             lock_guard<mutex> lock(stateMutex);
             BoardState* board = getBoardForSocketLocked(clientSocket);
-            if (board == nullptr) {
-                errorMessage = "Client is not synced to an active board.";
+            if (board == nullptr || permissionFor(clientSocket, board->boardID) < BoardRole::Viewer) {
+                errorMessage = "This selection requires access to the active board.";
             } else {
                 boardID = board->boardID;
                 const bool objectExists = objectType == "card"
@@ -884,7 +927,7 @@ void handleObjectSelection(int clientSocket, const string& payloadStr) {
                         {"objectType", objectType},
                         {"objectID", objectID},
                         {"selected", selected},
-                        {"clientName", clientName},
+                        {"clientName", serverAccess ? serverAccess->session(clientSocket).account.name : clientName},
                         {"selectionColor", selectionColor},
                         {"clientSocket", clientSocket},
                         {"boardID", boardID}
@@ -1091,6 +1134,11 @@ bool handleSyncBoard(int clientSocket, const string& payloadStr) {
 
         {
             lock_guard<mutex> lock(stateMutex);
+            const auto role = permissionFor(clientSocket, boardID);
+            if (role == BoardRole::None) {
+                sendError(clientSocket, 403, "This board is unavailable to your account.", "SYNC_BOARD");
+                return false;
+            }
 
             auto activeBoard = activeBoards.find(boardID);
             if (activeBoard == activeBoards.end()) {
@@ -1112,7 +1160,9 @@ bool handleSyncBoard(int clientSocket, const string& payloadStr) {
                 activeBoard = activeBoards.emplace(boardID, loadedBoard).first;
             }
 
-            const string snapshot = ServerBoardCommandProcessor::boardSnapshotToJSON(activeBoard->second).dump();
+            auto snapshotData = ServerBoardCommandProcessor::boardSnapshotToJSON(activeBoard->second);
+            if (serverAccess) snapshotData["role"] = roleName(role);
+            const string snapshot = snapshotData.dump();
             if (snapshot.size() > MAX_PACKET_PAYLOAD_BYTES) {
                 sendError(clientSocket, 413, "Board exceeds the 10 MiB snapshot limit.", "SYNC_BOARD");
                 return false;
@@ -1234,9 +1284,14 @@ bool handleSaveBoard(int clientSocket, const string& payloadStr) {
                 lock_guard<mutex> lock(stateMutex);
                 BoardState* board = getBoardForSocketLocked(clientSocket);
                 if (board != nullptr) {
+                    const auto required = isSaveAs ? BoardRole::Owner : BoardRole::Editor;
+                    if (permissionFor(clientSocket, board->boardID) < required) {
+                        sendError(clientSocket, 403, "You do not have permission to save or rename this board.", requestType);
+                        return false;
+                    }
                     clientHasBoard = true;
                     boardID = board->boardID;
-                    if (isSaveAs) {
+                    if (isSaveAs && !serverAccess) {
                         BoardList boardList;
                         if (boardDatabase.listBoards(boardList)) {
                             auto existingBoard = boardList.find(requestedBoardName);
@@ -1340,9 +1395,13 @@ bool handleListBoards(int clientSocket, const string& payloadStr) {
                     if (board.boardName.empty()) continue;
 
                     BoardInfo boardInfo;
-                    auto savedBoard = boardList.find(board.boardName);
-                    if (savedBoard != boardList.end()) {
+                    const auto matches = boardList.equal_range(board.boardName);
+                    const auto savedBoard = std::find_if(matches.first, matches.second, [&](const auto& entry) {
+                        return entry.second.boardID == board.boardID;
+                    });
+                    if (savedBoard != matches.second) {
                         boardInfo = savedBoard->second;
+                        boardList.erase(savedBoard);
                     }
                     boardInfo.boardID = board.boardID;
                     if (!board.createdAt.empty()) {
@@ -1352,7 +1411,14 @@ bool handleListBoards(int clientSocket, const string& payloadStr) {
                         boardInfo.lastEditedAt = board.lastEditedAt;
                     }
                     boardInfo.theme = board.theme;
-                    boardList[board.boardName] = boardInfo;
+                    boardList.emplace(board.boardName, boardInfo);
+                }
+                if (serverAccess) {
+                    for (auto entry = boardList.begin(); entry != boardList.end();) {
+                        entry->second.role = permissionFor(clientSocket, entry->second.boardID);
+                        if (entry->second.role == BoardRole::None) entry = boardList.erase(entry);
+                        else ++entry;
+                    }
                 }
             }
         }
@@ -1363,13 +1429,15 @@ bool handleListBoards(int clientSocket, const string& payloadStr) {
         }
         json boardItems = json::array();
         for (const auto& entry : boardList) {
-            boardItems.push_back({
+            json item{
                 {"boardName", entry.first},
                 {"boardID", entry.second.boardID},
                 {"createdAt", entry.second.createdAt},
                 {"lastEditedAt", entry.second.lastEditedAt},
                 {"theme", entry.second.theme}
-            });
+            };
+            if (serverAccess) item["role"] = roleName(entry.second.role);
+            boardItems.push_back(std::move(item));
         }
         const string response = json{{"boards", boardItems}}.dump();
         if (response.size() > MAX_PACKET_PAYLOAD_BYTES) {
@@ -1401,9 +1469,18 @@ bool handleCreateBoard(int clientSocket, const string& payloadStr) {
         bool boardCreated = false;
         {
             lock_guard<mutex> lock(stateMutex);
+            int64_t owner = 0;
+            if (serverAccess) {
+                owner = serverAccess->session(clientSocket).account.id;
+                if (!owner || !accessStore->mayCreateBoard(owner)) {
+                    sendError(clientSocket, 403, "This account cannot create another board.", "CREATE_BOARD");
+                    return false;
+                }
+                newBoard.boardName = "Untitled board";
+            }
             boardCreated = boardDatabase.getNextBoardID(newBoard.boardID);
             if (boardCreated) {
-                boardCreated = boardDatabase.saveBoard(newBoard, false);
+                boardCreated = boardDatabase.saveBoard(newBoard, false, owner);
             }
         }
 
@@ -1442,6 +1519,10 @@ bool handleDeleteBoard(int clientSocket, const string& payloadStr) {
         bool boardDeleted = false;
         {
             lock_guard<mutex> lock(stateMutex);
+            if (permissionFor(clientSocket, boardID) != BoardRole::Owner) {
+                sendError(clientSocket, 403, "Only a board owner may delete it.", "DELETE_BOARD");
+                return false;
+            }
             auto activeBoard = activeBoards.find(boardID);
             boardHasClients = activeBoard != activeBoards.end() && !activeBoard->second.connectedClients.empty();
 

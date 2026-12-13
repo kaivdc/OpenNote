@@ -394,7 +394,7 @@ void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHan
                         boardInfo.theme = boardJSON.at("theme").get<BoardTheme>();
                     }
                     if (!boardName.empty() && boardInfo.boardID > 0) {
-                        boardList[boardName] = boardInfo;
+                        boardList.emplace(boardName, boardInfo);
                     }
                 }
                 renderer.setAvailableBoards(boardList);

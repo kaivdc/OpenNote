@@ -12,6 +12,7 @@
 #include <cmath>
 #include <iostream>
 #include "ClientSettings.h"
+#include "AccessProtocol.h"
 
 using namespace std;
 
@@ -44,7 +45,13 @@ LIST_BOARDS = 0x16,
 BOARD_LIST = 0x17,
 CREATE_BOARD = 0x18,
 DELETE_BOARD = 0x19,
-OBJECT_SELECTION = 0x20
+OBJECT_SELECTION = 0x20,
+HELLO = 0x30,
+LOGIN = 0x31,
+ISSUE_INVITE = 0x32,
+REDEEM_INVITE = 0x33,
+REVOKE_INVITE = 0x34,
+SET_BOARD_MEMBER = 0x35
 };
 
 struct Color {
@@ -181,12 +188,13 @@ struct BoardInfo {
     string createdAt;
     string lastEditedAt;
     BoardTheme theme;
+    BoardRole role = BoardRole::Owner;
 };
 
-using BoardList = map<string, BoardInfo>;
+using BoardList = multimap<string, BoardInfo>;
 
 struct BoardState {
-    uint32_t boardID;
+    uint32_t boardID = 0;
     uint64_t revision = 0;
     string boardName;
     string createdAt;
@@ -196,6 +204,7 @@ struct BoardState {
     vector<int> connectedClients;
     BoardTheme theme;
     Settings user_settings;
+    BoardRole role = BoardRole::Owner;
 
     uint32_t nextCardID = 1;
     uint32_t nextConnectorID = 1;

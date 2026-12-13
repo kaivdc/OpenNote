@@ -100,7 +100,7 @@ bool BoardDatabase::open(const std::string& databasePath) {
 }
 
 // Creates or updates the tables used to store boards, cards, and connectors
-bool BoardDatabase::initialize() {
+bool BoardDatabase::initialize(bool uniqueNames) {
     if (database == nullptr) {
         logServerMessage("ERROR", "Database must be open before creating tables.");
         return false;
@@ -235,7 +235,8 @@ bool BoardDatabase::initialize() {
     if (!assignDefaultBoardNames()) {
         return false;
     }
-    return executeSQL("CREATE UNIQUE INDEX IF NOT EXISTS unique_board_name ON boards(board_name) WHERE board_name <> ''; ");
+    return !uniqueNames ||
+        executeSQL("CREATE UNIQUE INDEX IF NOT EXISTS unique_board_name ON boards(board_name) WHERE board_name <> ''; ");
 }
 
 // Reserves the next board ID without reusing deleted IDs
@@ -343,11 +344,7 @@ bool BoardDatabase::listBoards(BoardList& boardList) {
         boardInfo.theme.connectorColor = readColorValues(statement, 12);
         boardInfo.theme.accentColor = readColorValues(statement, 16);
         boardInfo.theme.importantElements = readColorValues(statement, 20);
-        if (!boardList.emplace(boardName, boardInfo).second) {
-            logServerMessage("ERROR", "Board database contains duplicate board names.");
-            sqlite3_finalize(statement);
-            return false;
-        }
+        boardList.emplace(boardName, boardInfo);
     }
 
     if (result != SQLITE_DONE) {
@@ -456,7 +453,7 @@ bool BoardDatabase::assignDefaultBoardNames() {
         }
         BoardInfo boardInfo;
         boardInfo.boardID = boardID;
-        boardList[boardName] = boardInfo;
+        boardList.emplace(boardName, boardInfo);
     }
     sqlite3_finalize(statement);
     return true;
@@ -613,7 +610,7 @@ bool BoardDatabase::loadBoard(uint32_t boardID, BoardState& board, bool& found) 
 }
 
 // Saves a board and its cards and connectors in one transaction, assigning a default name when needed
-bool BoardDatabase::saveBoard(BoardState& board, bool updateEditDate) {
+bool BoardDatabase::saveBoard(BoardState& board, bool updateEditDate, std::int64_t newOwner) {
     if (database == nullptr || !board.isValid()) {
         logServerMessage("ERROR", "Database must be open and board must be valid to save a board.");
         return false;
@@ -816,6 +813,20 @@ bool BoardDatabase::saveBoard(BoardState& board, bool updateEditDate) {
     const std::string createdAt = readTextValue(statement, 0);
     const std::string lastEditedAt = readTextValue(statement, 1);
     sqlite3_finalize(statement);
+
+    if (newOwner) {
+        sqlite3_stmt* membership = nullptr;
+        const bool assigned = prepareStatement(database,
+            "INSERT INTO access_memberships(board_id,account_id,role) VALUES(?,?,3);", &membership) &&
+            sqlite3_bind_int64(membership, 1, board.boardID) == SQLITE_OK &&
+            sqlite3_bind_int64(membership, 2, newOwner) == SQLITE_OK &&
+            runStatement(database, membership, "Could not set the new board owner");
+        sqlite3_finalize(membership);
+        if (!assigned) {
+            rollbackTransaction();
+            return false;
+        }
+    }
 
     if (!executeSQL("COMMIT;")) {
         rollbackTransaction();

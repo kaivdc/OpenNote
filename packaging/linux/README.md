@@ -22,14 +22,46 @@ The packaged server accepts `--config /path/to/server.json`. Use the bundled [ex
 | `status_path` | Optional local JSON file with the current server status |
 | `admin` | Optional local dashboard. Defaults to `127.0.0.1:8090` when enabled |
 | `discovery.display_name` | Optional name reserved for a LAN advertisement |
+| `tls.certificate`, `tls.private_key` | PEM certificate chain and private key for the authenticated board listener |
+| `legacy_owner` | Existing account that receives ownership of boards during the first upgrade to TLS |
+| `session_seconds` | Sign-in lifetime in seconds, from 5 to 86400. Defaults to eight hours |
 
 Positional arguments `PORT [LISTEN_ADDRESS]` override the configuration's board listener values. Use `--trusted-lan` or `trusted_lan` to allow anonymous plaintext board sessions on a non-loopback address within a trusted network.
 
-When configured, the server writes an atomic status snapshot once the database and listener are ready. It includes `state`, `pid`, `board_listener`, `share_endpoint`, `share_scope`, `connected_clients`, `saved_boards`, `database_path`, and `last_backup`. A configured share address takes precedence. The snapshot refreshes about once a second when values change.
+When configured, the server writes an atomic status snapshot once the database and listener are ready. It includes `state`, `pid`, `board_listener`, `share_endpoint`, `share_scope`, `connected_clients`, `saved_boards`, `database_path`, and `last_backup`. A configured share address takes precedence and each TLS endpoint carries `"tls": true`. The snapshot refreshes about once a second when values change.
 
 ### Local dashboard
 
 Add `"admin": {"listen_address": "127.0.0.1", "port": 8090}` to the server configuration. From the server host, open `http://127.0.0.1:8090/`. The dashboard uses `GET /api/status` and shows readiness, the board listener, a copyable connection address, client and board counts, the database location, and the last backup result. The admin listener accepts IPv4 loopback addresses and requires a matching local Host header.
+
+### Authenticated board access
+
+Provision accounts on the host as the same operating-system user that runs the service. Stop the server before running the account command. Enter a password when prompted.
+
+```sh
+./OpenNoteServer --config server.json --add-user owner
+./OpenNoteServer --config server.json --add-user teammate
+```
+
+Use a certificate for the DNS name or IP that clients enter and set `advertised_host` to that name or IP. Add the TLS settings to the server configuration. The example below assigns older anonymous boards to the `owner` account. For a new database, you can omit `legacy_owner`.
+
+```json
+{
+  "listen_address": "0.0.0.0",
+  "port": 5432,
+  "advertised_host": "notes.example.org",
+  "database_path": "opennote.db",
+  "legacy_owner": "owner",
+  "tls": {
+    "certificate": "notes-fullchain.pem",
+    "private_key": "notes-key.pem"
+  }
+}
+```
+
+Back up an existing database before its first authenticated start. The upgrade assigns ownership transactionally and preserves board IDs and contents. Once upgraded, the database requires TLS. Give the service account read access to the PEM files and restrict private-key access. The TLS listener requires sign-in and can be used with or without the local dashboard.
+
+Use a client that supports the OpenNote version 1 access protocol to connect to the TLS listener.
 
 ## Install as an unprivileged service
 
@@ -53,4 +85,4 @@ Test restore by creating a separate instance with its own unused port and fresh 
 
 ## Local release checks
 
-From the source checkout, run `python3 tests/protocol_runner.py` for the protocol suite and `python3 tests/release_smoke.py --server PATH_TO_OPENNOTESERVER` against the packaged server.
+From the source checkout, run `python3 tests/protocol_runner.py` for the protocol suite and `python3 tests/release_smoke.py --server PATH_TO_OPENNOTESERVER` against the packaged server. Run `python3 tests/access_smoke.py` for TLS, board roles, migrations, and the local status API.
