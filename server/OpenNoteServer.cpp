@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <nlohmann/json.hpp>
 
+#include "AdminServer.h"
 #include "AtomicFile.h"
 #include "BoardStructs.h"
 #include "ServerBackup.h"
@@ -625,6 +626,19 @@ int main(int argc, char* argv[]) {
     signal(SIGTERM, stopServer);
     signal(SIGPIPE, SIG_IGN);
 
+    AdminServer admin;
+    if (config.adminListener) {
+        string error;
+        if (!admin.start(*config.adminListener, [&config] {
+                return serverStatus(config, boardsHealthy ? "ready" : "degraded");
+            }, error)) {
+            logServerMessage("ERROR", "Could not open the local admin listener: " + error);
+            close(listener);
+            return 1;
+        }
+        logServerMessage("INFO", "Admin dashboard at http://" + endpointAddress(*config.adminListener));
+    }
+
     thread autoSaveThread;
     try {
         autoSaveThread = thread(autoSaveBoards, std::cref(config));
@@ -686,6 +700,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    admin.stop();
     close(listener);
     listener = -1;
     stopClientConnections();

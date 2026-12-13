@@ -20,12 +20,16 @@ The packaged server accepts `--config /path/to/server.json`. Use the bundled [ex
 | `database_path` | SQLite state, defaulting to `opennote.db` beside the configuration |
 | `log_path` | File to append to, or `null` for console output only |
 | `status_path` | Optional local JSON file with the current server status |
-| `admin` | Optional settings reserved for a local dashboard |
+| `admin` | Optional local dashboard. Defaults to `127.0.0.1:8090` when enabled |
 | `discovery.display_name` | Optional name reserved for a LAN advertisement |
 
 Positional arguments `PORT [LISTEN_ADDRESS]` override the configuration's board listener values. Use `--trusted-lan` or `trusted_lan` to allow anonymous plaintext board sessions on a non-loopback address within a trusted network.
 
 When configured, the server writes an atomic status snapshot once the database and listener are ready. It includes `state`, `pid`, `board_listener`, `share_endpoint`, `share_scope`, `connected_clients`, `saved_boards`, `database_path`, and `last_backup`. A configured share address takes precedence. The snapshot refreshes about once a second when values change.
+
+### Local dashboard
+
+Add `"admin": {"listen_address": "127.0.0.1", "port": 8090}` to the server configuration. From the server host, open `http://127.0.0.1:8090/`. The dashboard uses `GET /api/status` and shows readiness, the board listener, a copyable connection address, client and board counts, the database location, and the last backup result. The admin listener accepts IPv4 loopback addresses and requires a matching local Host header.
 
 ## Install as an unprivileged service
 

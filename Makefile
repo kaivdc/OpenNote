@@ -40,7 +40,7 @@ IMGUI_OBJS = $(IMGUI_SRCS:.cpp=.o)
 SHARED_OBJS = shared/CardImage.o
 
 SERVER_OBJS = server/OpenNoteServer.o server/ServerBoardCommandProcessor.o server/BoardDatabase.o \
-              server/ServerLogging.o server/ServerConfig.o server/ServerBackup.o
+              server/ServerLogging.o server/ServerConfig.o server/ServerBackup.o server/AdminServer.o
 CLIENT_OBJS = client/OpenNoteClient.o client/ClientRenderer.o client/BoardInspector.o client/ClientImageCache.o \
               client/LocalBoardCommandHandler.o client/PacketCreation.o
 
@@ -65,6 +65,8 @@ $(CLIENT_OBJS): shared/BoardStructs.h shared/ClientSettings.h client/BoardComman
 $(SERVER_OBJS): shared/BoardStructs.h shared/ClientSettings.h server/ServerBoardCommandProcessor.h \
                 server/BoardDatabase.h server/ServerLogging.h server/ServerConfig.h server/ServerBackup.h
 $(CLIENT_OBJS) $(SERVER_OBJS): shared/AtomicFile.h shared/ServerEndpoint.h shared/CardImage.h
+server/OpenNoteServer.o: server/AdminServer.h
+server/AdminServer.o: server/AdminServer.h server/AdminAssets.h
 shared/CardImage.o: shared/CardImage.h third_party/stb_image.h
 
 client/%.o: client/%.cpp
