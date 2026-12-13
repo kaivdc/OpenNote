@@ -1060,8 +1060,8 @@ bool handleSyncBoard(int clientSocket, const string& payloadStr) {
             auto& connectedClients = activeBoard->second.connectedClients;
             if (std::find(connectedClients.begin(), connectedClients.end(), clientSocket) == connectedClients.end()) {
                 connectedClients.push_back(clientSocket);
+                currentClients = connectedClients;
             }
-            currentClients = connectedClients;
 
             for (int connectedClient : connectedClients) {
                 if (connectedClient == clientSocket) continue;
@@ -1091,8 +1091,10 @@ bool handleSyncBoard(int clientSocket, const string& payloadStr) {
             }
         }
 
-        nlohmann::json joinPayload = {{"childSocket", clientSocket}, {"boardID", boardID}};
-        broadcastToClients(currentClients, clientSocket, static_cast<uint8_t>(OpCode::CLIENT_CONNECTED), joinPayload.dump(), false);
+        if (!currentClients.empty()) {
+            nlohmann::json joinPayload = {{"childSocket", clientSocket}, {"boardID", boardID}};
+            broadcastToClients(currentClients, clientSocket, static_cast<uint8_t>(OpCode::CLIENT_CONNECTED), joinPayload.dump(), false);
+        }
 
         logServerMessage("INFO", "clientSocket=" + to_string(clientSocket) + " boardID=" + to_string(boardID) +
                          " request=SYNC_BOARD outcome=success");

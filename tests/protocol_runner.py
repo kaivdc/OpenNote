@@ -1,4 +1,6 @@
 import argparse
+import atexit
+from contextlib import closing
 import datetime
 import json
 import pathlib
@@ -97,6 +99,18 @@ def recv_reply(s, timeout=3):
         if response[0] not in (10, 11):
             return response
 
+def recv_event(s, opcode, board_id, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = recv(s, max(0.001, deadline - time.monotonic()))
+        if response is None:
+            break
+        if response[0] == opcode and response[1].get('boardID') == board_id:
+            return response[1]
+        if response[0] not in (10, 11, 0x20):
+            raise AssertionError(f'unexpected reply while waiting for {opcode:#04x}: {response[0]:#04x}')
+    raise AssertionError(f'no event {opcode:#04x} for board {board_id}')
+
 def send(s, op, p=None, raw=False):
     s.sendall(pack(op, p, raw))
 
@@ -108,6 +122,8 @@ def call(s, op, p=None, raw=False, t=3):
     return r
 
 def ex(r, op, code=None):
+    if r is None:
+        raise AssertionError(f'no frame received while waiting for {op:#04x}')
     if r[0] != op:
         raise AssertionError(f'opcode {r[0]:#x}, expected {op:#x}: {r[1]}')
     if code is not None and (not isinstance(r[1], dict) or r[1].get('errCode') != code):
@@ -170,7 +186,12 @@ def stop():
     global proc, con
     if proc and proc.poll() is None:
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=10)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
         log('SERVER', f'stopped exit={proc.returncode}')
     if con:
         con.close()
@@ -189,6 +210,7 @@ def run(tc, fn):
 def need(x, msg):
     if not x:
         raise AssertionError(msg)
+atexit.register(stop)
 print(f'Evidence directory: {R}', flush=True)
 start()
 
@@ -372,7 +394,9 @@ def tc26():
 run('TC-26', tc26)
 
 def tc110():
-    ex(call(s, 3, {'cardID': ia, 'text': 'x' * 4096}), 3)
+    card = next(q for q in snap(s)['cards'] if q['cardID'] == ia)
+    ex(call(s, 3, {'cardID': ia, 'text': 'x' * 4096,
+                   'expectedTextRevision': card['textRevision']}), 3)
     z = next((z for z in snap(s)['cards'] if z['cardID'] == ia))
     need(len(z['text'].encode()) == 4096, 'length mismatch')
     return '4096 bytes accepted and all bytes appeared in SYNC_BOARD'
@@ -460,7 +484,10 @@ def tc62():
 run('TC-62', tc62)
 
 def tc63():
-    s.sendall(pack(2, {'cardID': ic, 'x': 200, 'y': 210, 'width': 240, 'height': 180}) + pack(3, {'cardID': ic, 'text': 'Updated'}))
+    card = next(q for q in snap(s)['cards'] if q['cardID'] == ic)
+    move = pack(2, {'cardID': ic, 'x': 200, 'y': 210, 'width': 240, 'height': 180})
+    edit = pack(3, {'cardID': ic, 'text': 'Updated', 'expectedTextRevision': card['textRevision']})
+    s.sendall(move + edit)
     ex(recv(s), 2)
     ex(recv(s), 3)
     q = next((q for q in snap(s)['cards'] if q['cardID'] == ic))
@@ -472,7 +499,8 @@ def tc86():
     q = newcard(s, x=900, y=900, text='CRUD')
     i = q['cardID']
     ex(call(s, 2, {'cardID': i, 'x': 920, 'y': 930, 'width': 100, 'height': 90}), 2)
-    ex(call(s, 3, {'cardID': i, 'text': 'CRUD edited'}), 3)
+    ex(call(s, 3, {'cardID': i, 'text': 'CRUD edited',
+                   'expectedTextRevision': q['textRevision']}), 3)
     ex(call(s, 5, {'cardID': i}), 5)
     need(i not in {q['cardID'] for q in snap(s)['cards']}, 'card remains')
     return f'CREATE/MOVE/EDIT/DELETE returned expected opcodes, card {i} absent'
@@ -545,11 +573,19 @@ saved = {}
 def tc51():
     q = newcard(s, x=1100, y=100, text='autosave TC51')
     saved['id'] = q['cardID']
-    time.sleep(31)
-    rows = list(sqlite3.connect(DB).execute("select card_id from cards where board_id=1 and text='autosave TC51'"))
-    t = (R / 'opennote.log').read_text()
-    need(rows and 'reason=periodic_autosave' in t, 'periodic save/card row missing')
-    return f"31 seconds later SQLite contained card ID {saved['id']} and periodic_autosave was logged"
+    server_log = R / 'opennote.log'
+    event = 'boardID=1 event=board_saved reason=periodic_autosave'
+    previous_saves = server_log.read_text().count(event)
+    deadline = time.monotonic() + 36
+    while time.monotonic() < deadline:
+        if server_log.read_text().count(event) > previous_saves:
+            with closing(sqlite3.connect(DB)) as db:
+                row = db.execute('SELECT text FROM cards WHERE board_id=1 AND card_id=?',
+                                 (q['cardID'],)).fetchone()
+            need(row == ('autosave TC51',), 'periodic save completed but the saved card is missing')
+            return f"periodic autosave completed and SQLite contained card ID {saved['id']}"
+        time.sleep(0.1)
+    raise AssertionError('periodic save did not complete within 36 seconds')
 run('TC-51', tc51)
 
 def tc52():
@@ -657,37 +693,70 @@ def tc48():
 
     def go(sock, text):
         bar.wait()
-        send(sock, 3, {'cardID': race['cardID'], 'text': text})
-    t1 = threading.Thread(target=go, args=(ma, 'last update A'))
-    t2 = threading.Thread(target=go, args=(mb, 'last update B'))
+        send(sock, 3, {'cardID': race['cardID'], 'text': text,
+                       'expectedTextRevision': race['textRevision']})
+    edits = ((ma, 'concurrent edit A'), (mb, 'concurrent edit B'))
+    t1 = threading.Thread(target=go, args=edits[0])
+    t2 = threading.Thread(target=go, args=edits[1])
     t1.start()
     t2.start()
     bar.wait()
     t1.join()
     t2.join()
-    a = [ex(recv(ma), 3), ex(recv(ma), 3)]
-    b = [ex(recv(mb), 3), ex(recv(mb), 3)]
-    end = next((q['text'] for q in snap(ma, mid)['cards'] if q['cardID'] == race['cardID']))
-    need(a[-1]['text'] == end and b[-1]['text'] == end, 'clients ended on different values')
-    drain(mb)
-    return f'both clients received both edits, last server value {end} matched'
+    updates, conflicts = [], []
+    for sock, attempted_text in edits:
+        reply = recv_reply(sock)
+        conflict = None
+        if reply and reply[0] == 255:
+            conflict = ex(reply, 255, 409)
+            reply = recv_reply(sock)
+        update = ex(reply, 3)
+        updates.append(update)
+        if update['text'] != attempted_text:
+            conflicts.append(conflict or ex(recv_reply(sock), 255, 409))
+        else:
+            need(conflict is None, 'the winning edit also received a conflict')
+
+    card = next(q for q in snap(ma, mid)['cards'] if q['cardID'] == race['cardID'])
+    need(len(conflicts) == 1, f'expected one conflict, got {len(conflicts)}')
+    need(card['textRevision'] == race['textRevision'] + 1, 'text revision did not advance once')
+    need(all(update['text'] == card['text'] and update['textRevision'] == card['textRevision']
+             for update in updates), 'peers did not receive the same accepted edit')
+    need(conflicts[0]['currentText'] == card['text'] and
+         conflicts[0]['textRevision'] == card['textRevision'], 'conflict did not include the committed value')
+    return 'one edit was accepted by both clients and the other received the current text and revision'
 run('TC-48', tc48)
+
+def same_board_resync():
+    send(ma, 0x20, {'objectType': 'card', 'objectID': race['cardID'], 'selected': True,
+                    'clientName': 'Selection tester', 'selectionColor': {'r': 255, 'g': 128, 'b': 0, 'a': 255}})
+    selection = recv_event(mb, 0x20, mid)
+    state = snap(mb, mid)
+    need(any(card['cardID'] == race['cardID'] for card in state['cards']), 'resync omitted the card')
+    need(recv_event(mb, 0x20, mid) == selection, 'resync did not replay the peer selection')
+
+    # A subsequent reply from mb orders ma's check after the server completed resync.
+    boards(mb)
+    send(ma, 22, {})
+    ex(recv(ma), 23)
+    return 'resync returned a snapshot and peer selection without publishing a new join'
+run('SAME-BOARD-RESYNC', same_board_resync)
 
 def tc49():
     bye(ma)
-    p = recv(mb, 2)
-    need(p and p[0] == 11, 'no CLIENT_DISCONNECTED')
+    recv_event(mb, 11, mid)
     return 'normal disconnect sent CLIENT_DISCONNECTED 0x0B to remaining client'
 run('TC-49', tc49)
 
 def tc50():
     crash = conn(mid)
-    drain(mb)
+    join = recv_event(mb, 10, mid)
     crash.close()
-    p = recv(mb, 2)
-    need(p and p[0] == 11, 'no forced disconnect update')
+    leave = recv_event(mb, 11, mid)
+    need(leave['clientSocket'] == join['childSocket'], 'abrupt disconnect reported a different client')
     card = next((q for q in snap(mb, mid)['cards'] if q['text'] == 'broadcast proof'))
-    ex(call(mb, 3, {'cardID': card['cardID'], 'text': 'server still works'}), 3)
+    ex(call(mb, 3, {'cardID': card['cardID'], 'text': 'server still works',
+                    'expectedTextRevision': card['textRevision']}), 3)
     bye(mb)
     d = conn()
     ls = ex(call(d, 25, {'boardID': mid}), 23)['boards']
@@ -703,8 +772,8 @@ def save_logs():
     need('request=LIST_BOARDS outcome=success' in t and 'event=connected' in t, 'required server log evidence absent')
     return 'timestamped log contains startup, connection, requests, errors, saves, disconnects'
 run('TC-66', save_logs)
-results['TC-94'] = {'status': 'Partial', 'actual': 'server log has autosave completion entries but no save-start timestamp, request-during-write timing could not be established'}
-log('TC-94', 'PARTIAL actual=no save-start log event, timing during database write is not observable')
+results['TC-94'] = {'status': 'Skipped', 'actual': 'overlap with the autosave write requires a deterministic save barrier; TC-51 verifies periodic save completion and contents'}
+log('TC-94', 'SKIP ' + results['TC-94']['actual'])
 log('SUMMARY', 'results=' + json.dumps(results, ensure_ascii=False))
 (R / 'protocol-results.json').write_text(json.dumps(results, indent=2, ensure_ascii=False))
 stop()
