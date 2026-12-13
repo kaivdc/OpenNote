@@ -6,6 +6,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <atomic>
+#include <iostream>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -28,7 +33,10 @@
 #include <unordered_map>
 #include <nlohmann/json.hpp>
 
+#include "AtomicFile.h"
 #include "BoardStructs.h"
+#include "ServerBackup.h"
+#include "ServerConfig.h"
 #include "BoardDatabase.h"
 #include "ServerBoardCommandProcessor.h"
 #include "ServerLogging.h"
@@ -36,7 +44,6 @@
 using namespace std;
 using json = nlohmann::json;
 
-constexpr int DEFAULT_SERVER_PORT = 5432; // default port when no port is provided
 constexpr int AUTO_SAVE_INTERVAL_SECONDS = 30;
 constexpr size_t MAX_ACTIVE_CLIENTS = 16;
 constexpr size_t MAX_OUTBOUND_QUEUE_BYTES = MAX_PACKET_PAYLOAD_BYTES + 5;
@@ -52,6 +59,7 @@ unordered_map<uint32_t, BoardState> activeBoards; // Maps boardID to boardState 
 unordered_map<int, uint32_t> clientBoardMap; // Maps socket identifier to a active boardID
 unordered_map<int, vector<json>> activeSelections; // Maps each client to the objects they have selected
 BoardDatabase boardDatabase;
+std::atomic_bool boardsHealthy{true};
 mutex stateMutex;
 mutex eventDispatchMutex;
 mutex clientSocketsMutex;
@@ -93,8 +101,8 @@ void cleanupClientSession(int clientSocket, const string& disconnectReason);
 void stopClientConnections();
 void waitForClientThreads();
 void finishClientThread();
-void saveActiveBoards(const string& saveReason);
-void autoSaveBoards();
+bool saveActiveBoards(const string& saveReason);
+void autoSaveBoards(const ServerConfig& config);
 void stopAutoSave();
 bool readExact(int sock, char* buffer, size_t bytesToRead, int timeoutSeconds);
 bool sendPacket(int sock, uint8_t msgType, const std::string& payloadStr);
@@ -136,13 +144,10 @@ string opcodeName(uint8_t msgType) {
     return "UNKNOWN";
 }
 
-// Stops the server listener when the process receives a shutdown signal
+// Lets the listener loop stop when the process receives a shutdown signal
 void stopServer(int signalNumber) {
     (void)signalNumber;
     serverStopping = 1;
-    if (listener >= 0) {
-        close(listener);
-    }
 }
 
 // Reads packets from one client and dispatches each request
@@ -480,163 +485,218 @@ void sendError(int sock, int errCode, const string& errorMsg, const string& requ
 }
 
 // Starts the server listener and accepts client connections
-int main(int argc, char* argv[])
-{
-    struct sockaddr_in myaddr;     // server address
-    struct sockaddr_in remoteaddr; // client address
-    int newfd;                     // newly accept()ed socket descriptor
-    int yes = 1;                   // for setsockopt() SO_REUSEADDR, below
-    socklen_t addrlen;
-
-    if (!openServerLog()) {
-        logServerMessage("WARN", "Could not open opennote.log; writing server messages to the console only");
-    }
-
-    int serverPort = DEFAULT_SERVER_PORT;
-    if (argc > 3) {
-        logServerMessage("ERROR", "Usage: OpenNoteServer [port] [listen_address]");
-        return 1;
-    }
-    if (argc >= 2) {
-        char* portEnd = nullptr;
-        errno = 0;
-        const long parsedPort = strtol(argv[1], &portEnd, 10);
-        if (errno != 0 || portEnd == argv[1] || *portEnd != '\0' || parsedPort < 1 || parsedPort > 65535) {
-            logServerMessage("ERROR", "Port must be a number between 1 and 65535.");
-            return 1;
+class InstanceLock {
+public:
+    explicit InstanceLock(const std::filesystem::path& path)
+        : descriptor(open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600)) {
+        if (descriptor < 0) throw std::runtime_error("Could not open server instance lock: " + string(strerror(errno)));
+        if (flock(descriptor, LOCK_EX | LOCK_NB) < 0) {
+            const int error = errno;
+            close(descriptor);
+            throw std::runtime_error("Could not lock the board database for this server: " + string(strerror(error)));
         }
-        serverPort = static_cast<int>(parsedPort);
     }
-    logServerMessage("INFO", "Server starting port=" + to_string(serverPort));
+    ~InstanceLock() { close(descriptor); }
+    InstanceLock(const InstanceLock&) = delete;
+    InstanceLock& operator=(const InstanceLock&) = delete;
 
-    if (!boardDatabase.open("opennote.db") || !boardDatabase.initialize()) {
-        logServerMessage("ERROR", "Could not initialize the board database");
+private:
+    int descriptor;
+};
+
+json serverStatus(const ServerConfig& config, string state) {
+
+    size_t clients = 0;
+    {
+        lock_guard lock(clientSocketsMutex);
+        clients = activeClients.size();
+    }
+    std::optional<size_t> count;
+    {
+        lock_guard lock(stateMutex);
+        count = boardDatabase.savedBoardCount();
+    }
+
+    const auto sharing = config.shareEndpoint();
+    const auto address = [](const ServerEndpoint& endpoint) {
+        json value{{"host", endpoint.host}, {"port", endpoint.port}};
+        if (endpoint.tls) value["tls"] = true;
+        return value;
+    };
+    if (!count && state == "ready") state = "degraded";
+    return {
+        {"state", state},
+        {"pid", getpid()},
+        {"board_listener", address(config.listener)},
+        {"share_endpoint", sharing ? address(*sharing) : json(nullptr)},
+        {"share_scope", config.advertisedEndpoint ? "configured" :
+            (isLoopbackAddress(config.listener.host) ? "loopback" : "lan")},
+        {"connected_clients", clients},
+        {"saved_boards", count ? json(*count) : json(nullptr)},
+        {"database_path", config.databasePath.string()},
+        {"last_backup", readBackupStatus(config)},
+        {"configured_admin_listener", config.adminListener ? address(*config.adminListener) : json(nullptr)},
+        {"configured_discovery_name", config.discoveryName.empty() ? json(nullptr) : json(config.discoveryName)}
+    };
+}
+
+void publishStatus(const ServerConfig& config, const string& state, string& previous) {
+    if (config.statusPath.empty()) return;
+    string contents = serverStatus(config, state).dump(2) + "\n";
+    if (contents == previous) return;
+
+    string error;
+    if (writeAtomicFile(config.statusPath, contents, error)) {
+        previous = std::move(contents);
+    } else {
+        logServerMessage("WARN", "Could not publish server status: " + error);
+    }
+}
+
+void prepareDirectory(const std::filesystem::path& path) {
+    if (!path.empty() && path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+}
+
+int main(int argc, char* argv[]) {
+    ServerLaunch launch;
+    try {
+        launch = parseServerLaunch(argc, argv);
+    } catch (const std::exception& error) {
+        logServerMessage("ERROR", error.what());
         return 1;
     }
+    if (launch.help) {
+        std::cout << "Usage: OpenNoteServer [--config FILE] [--trusted-lan] [PORT [LISTEN_ADDRESS]]\n"
+                     "       OpenNoteServer [--config FILE] --backup FILE\n";
+        return 0;
+    }
+
+    const ServerConfig& config = launch.config;
+    umask(0077);
+    if (!launch.backupDestination.empty()) {
+        return runServerBackup(config, launch.backupDestination) ? 0 : 1;
+    }
+
+    std::optional<InstanceLock> instanceLock;
+    try {
+        prepareDirectory(config.databasePath);
+        instanceLock.emplace(config.instanceLockPath());
+        prepareDirectory(config.logPath);
+        prepareDirectory(config.statusPath);
+    } catch (const std::exception& error) {
+        logServerMessage("ERROR", error.what());
+        return 1;
+    }
+    if (!config.logPath.empty() && !openServerLog(config.logPath.string())) {
+        logServerMessage("WARN", "Could not open the configured log file; writing to the console only");
+    }
+
+    logServerMessage("INFO", "Server starting port=" + to_string(config.listener.port));
+    if (!boardDatabase.open(config.databasePath.string()) || !boardDatabase.initialize()) return 1;
     logServerMessage("INFO", "Board database ready");
 
-    // get the listener
-    if ((listener = socket(AF_INET, SOCK_STREAM, 0)) == -1)
-    {
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) {
         logServerMessage("ERROR", string("socket failed: ") + strerror(errno));
         return 1;
     }
 
-    // lose the pesky "address already in use" error message
-    if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(int)) == -1)
-    {
-        logServerMessage("ERROR", string("setsockopt failed: ") + strerror(errno));
+    const int yes = 1;
+    if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) < 0 ||
+        fcntl(listener, F_SETFL, O_NONBLOCK) < 0 || fcntl(listener, F_SETFD, FD_CLOEXEC) < 0) {
+        logServerMessage("ERROR", string("Could not configure listener socket: ") + strerror(errno));
         close(listener);
-        listener = -1;
         return 1;
     }
 
-    // bind
-    myaddr.sin_family = AF_INET;
-    myaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (argc == 3 && inet_pton(AF_INET, argv[2], &myaddr.sin_addr) != 1) {
-        logServerMessage("ERROR", "Listen address must be a valid IPv4 address.");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(config.listener.port);
+    inet_pton(AF_INET, config.listener.host.c_str(), &address.sin_addr);
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
+        listen(listener, 10) < 0) {
+        logServerMessage("ERROR", string("Could not listen on ") + endpointAddress(config.listener) +
+                         ": " + strerror(errno));
         close(listener);
-        listener = -1;
-        return 1;
-    }
-    myaddr.sin_port = htons(serverPort);
-    memset(&(myaddr.sin_zero), '\0', 8);
-    if (::bind(listener, (struct sockaddr *)&myaddr, sizeof(myaddr)) == -1)
-    {
-        logServerMessage("ERROR", string("bind failed: ") + strerror(errno));
-        close(listener);
-        listener = -1;
-        return 1;
-    }
-
-    // listen
-    if (listen(listener, 10) == -1)
-    {
-        logServerMessage("ERROR", string("listen failed: ") + strerror(errno));
-        close(listener);
-        listener = -1;
         return 1;
     }
 
     signal(SIGINT, stopServer);
     signal(SIGTERM, stopServer);
-    logServerMessage("INFO", "Server listening address=" + string(inet_ntoa(myaddr.sin_addr)) +
-                     " port=" + to_string(serverPort));
+    signal(SIGPIPE, SIG_IGN);
 
     thread autoSaveThread;
     try {
-        autoSaveThread = thread(autoSaveBoards);
+        autoSaveThread = thread(autoSaveBoards, std::cref(config));
     } catch (const system_error& error) {
         logServerMessage("ERROR", string("Could not start the board auto-save thread: ") + error.what());
         close(listener);
-        listener = -1;
         return 1;
     }
 
-    addrlen = sizeof(remoteaddr);
+    logServerMessage("INFO", "Server listening address=" + config.listener.host +
+                     " port=" + to_string(config.listener.port));
+    if (const auto sharing = config.shareEndpoint()) {
+        logServerMessage("INFO", "Client connection address=" + endpointAddress(*sharing));
+    }
+    while (!serverStopping) {
+        pollfd incoming{listener, POLLIN, 0};
+        const int available = poll(&incoming, 1, 250);
+        if (available == 0 || (available < 0 && errno == EINTR)) continue;
+        if (available < 0 || (incoming.revents & POLLIN) == 0) {
+            logServerMessage("ERROR", "The server listener stopped accepting connections");
+            break;
+        }
 
-    // main loop
-    for (;;)
-    {
-        // handle new connections
-        if ((newfd = accept(listener, (struct sockaddr *)&remoteaddr, &addrlen)) == -1)
-        {
-            if (serverStopping) {
-                break;
-            }
+        sockaddr_in remoteAddress{};
+        socklen_t length = sizeof(remoteAddress);
+        const int client = accept(listener, reinterpret_cast<sockaddr*>(&remoteAddress), &length);
+        if (client < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             logServerMessage("ERROR", string("accept failed: ") + strerror(errno));
             break;
         }
-        else
+
+        char remoteHost[INET_ADDRSTRLEN] = {};
+        inet_ntop(AF_INET, &remoteAddress.sin_addr, remoteHost, sizeof(remoteHost));
         {
-            shared_ptr<ClientOutboundQueue> outboundQueue = make_shared<ClientOutboundQueue>();
-            bool clientLimitReached = false;
-            {
-                lock_guard<mutex> lock(clientSocketsMutex);
-                clientLimitReached = activeClients.size() >= MAX_ACTIVE_CLIENTS;
-                if (!clientLimitReached) activeClients[newfd] = outboundQueue;
-            }
-            if (clientLimitReached) {
-                logServerMessage("WARN", "clientSocket=" + to_string(newfd) +
+            lock_guard<mutex> lock(clientSocketsMutex);
+            if (activeClients.size() >= MAX_ACTIVE_CLIENTS) {
+                logServerMessage("WARN", "clientSocket=" + to_string(client) +
                                  " event=connection_rejected reason=client_limit");
-                close(newfd);
+                close(client);
                 continue;
             }
-            logServerMessage("INFO", "clientSocket=" + to_string(newfd) + " event=connected address=" + inet_ntoa(remoteaddr.sin_addr));
+            activeClients.emplace(client, make_shared<ClientOutboundQueue>());
+        }
+        logServerMessage("INFO", "clientSocket=" + to_string(client) + " event=connected address=" + remoteHost);
 
-            {
-                lock_guard<mutex> lock(clientThreadsMutex);
-                activeClientThreads++;
-            }
-            try
-            {
-                thread cThread(ChildThread, (long)newfd);
-                cThread.detach();
-            }
-            catch(const system_error &e)
-            {
-                logServerMessage("ERROR", string("Client thread creation failed: ") + e.what());
-                cleanupClientSession(newfd, "thread_creation_failed");
-                stopOutboundQueue(newfd);
-                closeClientSocket(newfd);
-                finishClientThread();
-            }
+        {
+            lock_guard<mutex> lock(clientThreadsMutex);
+            activeClientThreads++;
+        }
+        try {
+            thread(ChildThread, static_cast<long>(client)).detach();
+        } catch (const system_error& error) {
+            logServerMessage("ERROR", string("Client thread creation failed: ") + error.what());
+            cleanupClientSession(client, "thread_creation_failed");
+            stopOutboundQueue(client);
+            closeClientSocket(client);
+            finishClientThread();
         }
     }
-    if (listener >= 0 && !serverStopping) {
-        close(listener);
-    }
+
+    close(listener);
     listener = -1;
     stopClientConnections();
     waitForClientThreads();
     stopAutoSave();
-    if (autoSaveThread.joinable()) {
-        autoSaveThread.join();
-    }
-    saveActiveBoards("server_shutdown");
+    autoSaveThread.join();
+    const bool saved = saveActiveBoards("server_shutdown");
+    string previous;
+    publishStatus(config, saved ? "stopped" : "degraded", previous);
     logServerMessage("INFO", "Server shutting down");
-    return serverStopping ? 0 : 1;
+    return serverStopping && saved ? 0 : 1;
 }
 
 // Returns the board assigned to a client while the state lock is held
@@ -945,27 +1005,41 @@ void finishClientThread() {
     }
 }
 
-// Saves every board currently loaded on the server without changing its edit date
-void saveActiveBoards(const string& saveReason) {
+// Saves loaded boards without changing their edit dates.
+bool saveActiveBoards(const string& saveReason) {
+    bool saved = true;
     lock_guard<mutex> lock(stateMutex);
     for (auto& [boardID, board] : activeBoards) {
         if (boardDatabase.saveBoard(board, false)) {
             logServerMessage("INFO", "boardID=" + to_string(boardID) + " event=board_saved reason=" + saveReason);
         } else {
             logServerMessage("ERROR", "boardID=" + to_string(boardID) + " event=board_save_failed reason=" + saveReason);
+            saved = false;
         }
     }
+    return saved;
 }
 
-// Saves loaded boards every 30 seconds until the server is shutting down
-void autoSaveBoards() {
+void autoSaveBoards(const ServerConfig& config) {
+    using Clock = chrono::steady_clock;
+    const auto interval = chrono::seconds(AUTO_SAVE_INTERVAL_SECONDS);
+    auto nextSave = Clock::now() + interval;
+    string previous;
     unique_lock<mutex> lock(autoSaveMutex);
-    while (!autoSaveCondition.wait_for(lock, chrono::seconds(AUTO_SAVE_INTERVAL_SECONDS), [] {
-        return autoSaveStopping;
-    })) {
+    while (!autoSaveStopping) {
         lock.unlock();
-        saveActiveBoards("periodic_autosave");
+        if (Clock::now() >= nextSave) {
+            boardsHealthy = saveActiveBoards("periodic_autosave");
+            nextSave = Clock::now() + interval;
+        }
+        try {
+            publishStatus(config, boardsHealthy ? "ready" : "degraded", previous);
+        } catch (const std::exception& error) {
+            logServerMessage("WARN", string("Could not assemble server status: ") + error.what());
+        }
+        const auto nextWake = config.statusPath.empty() ? nextSave : std::min(nextSave, Clock::now() + chrono::seconds(1));
         lock.lock();
+        autoSaveCondition.wait_until(lock, nextWake, [] { return autoSaveStopping; });
     }
 }
 

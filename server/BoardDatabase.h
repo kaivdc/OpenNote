@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 
 class BoardDatabase {
@@ -26,6 +27,7 @@ public:
     bool saveBoard(BoardState& board, bool updateEditDate = true);
     // Loads saved board names, IDs, and dates into an ordered map
     bool listBoards(BoardList& boardList);
+    std::optional<std::size_t> savedBoardCount();
     // Deletes one saved board and its cards and connectors
     bool deleteBoard(uint32_t boardID);
 

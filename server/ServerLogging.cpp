@@ -16,9 +16,9 @@ std::ofstream serverLogFile;
 }
 
 // Opens the server log file in append mode
-bool openServerLog() {
+bool openServerLog(const std::string& path) {
     std::lock_guard<std::mutex> lock(serverLogMutex);
-    serverLogFile.open("opennote.log", std::ios::app);
+    serverLogFile.open(path, std::ios::app);
     return serverLogFile.is_open();
 }
 

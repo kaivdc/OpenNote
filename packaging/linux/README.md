@@ -1,0 +1,52 @@
+# OpenNote Linux package
+
+From the source checkout, run `make package-linux`. Extract `build/opennote-linux-<arch>.tar.gz` into a location where you keep applications. The archive contains a prebuilt server, a desktop client and its assets, an example configuration, a systemd unit, and third-party notices.
+
+Build the archive on the Linux distribution and architecture you intend to support. The client uses the system GLFW and OpenGL libraries and needs an X11 or WSLg display. Both binaries use the system OpenSSL libraries, and the server uses SQLite. Use `ldd` on the binaries to check that the host provides their runtime dependencies.
+
+## Launch the desktop client
+
+Run the extracted `OpenNoteClient` from any working directory. Pass a host and port to connect. The launcher stores client settings under `${XDG_CONFIG_HOME:-$HOME/.config}/opennote`. To carry forward your existing preferences, copy the old `settings.json` to that directory before the first packaged launch. Set `OPENNOTE_CONFIG_DIR` for an alternate client settings directory.
+
+## Configure the server
+
+The packaged server accepts `--config /path/to/server.json`. Use the bundled [example configuration](server.json) when setting up a persistent service. Relative file paths resolve from the configuration file's directory.
+
+| Field | Purpose |
+| --- | --- |
+| `listen_address`, `port` | IPv4 board listener, defaulting to `127.0.0.1:5432` |
+| `trusted_lan` | Set to `true` to enable plaintext board sessions on a non-loopback bind |
+| `advertised_host`, `advertised_port` | Optional client-facing coordinates to publish in status. The port defaults to the board port |
+| `database_path` | SQLite state, defaulting to `opennote.db` beside the configuration |
+| `log_path` | File to append to, or `null` for console output only |
+| `status_path` | Optional local JSON file with the current server status |
+| `admin` | Optional settings reserved for a local dashboard |
+| `discovery.display_name` | Optional name reserved for a LAN advertisement |
+
+Positional arguments `PORT [LISTEN_ADDRESS]` override the configuration's board listener values. Use `--trusted-lan` or `trusted_lan` to allow anonymous plaintext board sessions on a non-loopback address within a trusted network.
+
+When configured, the server writes an atomic status snapshot once the database and listener are ready. It includes `state`, `pid`, `board_listener`, `share_endpoint`, `share_scope`, `connected_clients`, `saved_boards`, `database_path`, and `last_backup`. A configured share address takes precedence. The snapshot refreshes about once a second when values change.
+
+## Install as an unprivileged service
+
+On a Linux host running systemd, create a dedicated `opennote` user and group. Put the extracted application under `/opt/opennote`, copy the example configuration to `/etc/opennote/server.json`, and install `opennote.service` in `/etc/systemd/system`. Give the service user access to the configuration and keep the application files owned by the operator or package manager. The unit creates its persistent state directory at `/var/lib/opennote`.
+
+Start the service with `sudo systemctl enable --now opennote`. Use `sudo systemctl stop opennote` for a graceful shutdown and `sudo journalctl -u opennote` to read the service logs. The example sends logs to the journal, which can manage retention.
+
+For an upgrade, take a backup and stop the old server before starting the new one with the same database path. To move from a source checkout, stop the source server and install a snapshot of its `opennote.db` as `/var/lib/opennote/opennote.db`, owned by the service account.
+
+## Back up and restore
+
+Run the backup command as the server user with the same configuration. A backup uses the SQLite Online Backup API and checks the result before putting it at the requested path. Choose an unused destination in a directory writable by the service user. The command can run while clients are connected.
+
+```sh
+sudo install -d -m 0700 -o opennote -g opennote /var/lib/opennote/backups
+sudo -u opennote /opt/opennote/OpenNoteServer --config /etc/opennote/server.json \
+  --backup /var/lib/opennote/backups/opennote-backup.db
+```
+
+Test restore by creating a separate instance with its own unused port and fresh state directory. With that restore instance stopped, copy the backup into the `database_path` specified by its configuration. Give the restore service user ownership and write access before starting it. Connect to the restore instance and check board IDs, text, and attachments. Keep the live database and the original backup available while validating the restore.
+
+## Local release checks
+
+From the source checkout, run `python3 tests/protocol_runner.py` for the protocol suite and `python3 tests/release_smoke.py --server PATH_TO_OPENNOTESERVER` against the packaged server.

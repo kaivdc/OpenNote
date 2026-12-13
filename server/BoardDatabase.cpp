@@ -95,6 +95,7 @@ bool BoardDatabase::open(const std::string& databasePath) {
         }
         return false;
     }
+    sqlite3_busy_timeout(database, 1000);
     return true;
 }
 
@@ -290,6 +291,19 @@ bool BoardDatabase::getNextBoardID(uint32_t& boardID) {
 
     boardID = static_cast<uint32_t>(nextBoardID);
     return true;
+}
+
+std::optional<std::size_t> BoardDatabase::savedBoardCount() {
+    sqlite3_stmt* statement = nullptr;
+    if (!prepareStatement(database, "SELECT COUNT(*) FROM boards WHERE board_name <> '';", &statement)) {
+        return std::nullopt;
+    }
+    std::optional<std::size_t> count;
+    if (sqlite3_step(statement) == SQLITE_ROW) {
+        count = static_cast<std::size_t>(sqlite3_column_int64(statement, 0));
+    }
+    sqlite3_finalize(statement);
+    return count;
 }
 
 // Loads saved board names, IDs, and dates into an ordered map

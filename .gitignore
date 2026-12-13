@@ -15,6 +15,9 @@ opennote.db
 opennote.db-journal
 opennote.db-shm
 opennote.db-wal
+opennote.db.lock
+opennote.db.backup.json
 opennote.log
+/build/
 
 assets/*

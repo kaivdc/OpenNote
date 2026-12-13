@@ -1,0 +1,20 @@
+[Unit]
+Description=OpenNote whiteboard server
+After=network.target
+
+[Service]
+Type=simple
+User=opennote
+Group=opennote
+StateDirectory=opennote
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/opennote
+ExecStart=/opt/opennote/OpenNoteServer --config /etc/opennote/server.json
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

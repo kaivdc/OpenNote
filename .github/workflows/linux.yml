@@ -19,6 +19,12 @@ jobs:
         run: make -j2
       - name: Run protocol tests
         run: python3 tests/protocol_runner.py --output-dir build/test-evidence
+      - name: Package and verify the server
+        run: |
+          make package-linux
+          mkdir -p build/unpacked
+          tar -xf build/opennote-linux-"$(uname -m)".tar.gz -C build/unpacked
+          python3 tests/release_smoke.py --server build/unpacked/opennote/OpenNoteServer --output-dir build/release-evidence
       - name: Store protocol logs
         if: failure()
         uses: actions/upload-artifact@v7
@@ -27,4 +33,5 @@ jobs:
           path: |
             build/test-evidence/*.log
             build/test-evidence/protocol-results.json
+            build/release-evidence/*.log
           if-no-files-found: ignore

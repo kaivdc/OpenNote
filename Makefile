@@ -39,13 +39,17 @@ IMGUI_SRCS = imgui/imgui.cpp imgui/imgui_draw.cpp imgui/imgui_tables.cpp imgui/i
 IMGUI_OBJS = $(IMGUI_SRCS:.cpp=.o)
 SHARED_OBJS = shared/CardImage.o
 
-SERVER_OBJS = server/OpenNoteServer.o server/ServerBoardCommandProcessor.o server/BoardDatabase.o server/ServerLogging.o
+SERVER_OBJS = server/OpenNoteServer.o server/ServerBoardCommandProcessor.o server/BoardDatabase.o \
+              server/ServerLogging.o server/ServerConfig.o server/ServerBackup.o
 CLIENT_OBJS = client/OpenNoteClient.o client/ClientRenderer.o client/BoardInspector.o client/ClientImageCache.o \
               client/LocalBoardCommandHandler.o client/PacketCreation.o
 
 all: OpenNoteServer OpenNoteClient
 
-.PHONY: all clean
+.PHONY: all clean package-linux
+
+package-linux: all
+	bash packaging/linux/package.sh
 
 # Build the Server exe
 OpenNoteServer: $(SERVER_OBJS) $(SHARED_OBJS)
@@ -59,8 +63,8 @@ $(CLIENT_OBJS): shared/BoardStructs.h shared/ClientSettings.h client/BoardComman
                 client/BoardInspector.h client/ClientImageCache.h client/ClientRenderer.h client/ColorPicker.h \
                 client/LocalBoardCommandHandler.h client/PacketCreation.h
 $(SERVER_OBJS): shared/BoardStructs.h shared/ClientSettings.h server/ServerBoardCommandProcessor.h \
-                server/BoardDatabase.h server/ServerLogging.h
-$(CLIENT_OBJS) $(SERVER_OBJS): shared/CardImage.h
+                server/BoardDatabase.h server/ServerLogging.h server/ServerConfig.h server/ServerBackup.h
+$(CLIENT_OBJS) $(SERVER_OBJS): shared/AtomicFile.h shared/ServerEndpoint.h shared/CardImage.h
 shared/CardImage.o: shared/CardImage.h third_party/stb_image.h
 
 client/%.o: client/%.cpp

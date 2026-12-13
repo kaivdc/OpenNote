@@ -3,7 +3,7 @@
 
 #include <string>
 
-bool openServerLog();
+bool openServerLog(const std::string& path);
 void logServerMessage(const std::string& level, const std::string& message);
 
 #endif

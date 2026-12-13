@@ -1,0 +1,8 @@
+{
+  "listen_address": "127.0.0.1",
+  "port": 5432,
+  "trusted_lan": false,
+  "database_path": "/var/lib/opennote/opennote.db",
+  "log_path": null,
+  "status_path": "/var/lib/opennote/status.json"
+}
