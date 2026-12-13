@@ -37,6 +37,7 @@
 #include "AtomicFile.h"
 #include "ServerAccess.h"
 #include "BoardStructs.h"
+#include "LanDiscovery.h"
 #include "ServerBackup.h"
 #include "ServerConfig.h"
 #include "BoardDatabase.h"
@@ -625,7 +626,17 @@ int main(int argc, char* argv[]) {
     if (const auto sharing = config.shareEndpoint()) {
         logServerMessage("INFO", "Client connection address=" + endpointAddress(*sharing));
     }
+    DiscoveryProcess advertisement;
+    if (!config.discoveryName.empty()) {
+        if (isLoopbackAddress(config.listener.host)) {
+            logServerMessage("WARN", "LAN discovery requires a board listener on a local-network interface");
+        } else if (!announceLan(advertisement, config.discoveryName, config.listener, config.advertisedEndpoint)) {
+            logServerMessage("WARN", "LAN discovery could not start avahi-publish-service");
+        }
+    }
+
     while (!serverStopping) {
+        if (advertisement.reap()) logServerMessage("WARN", "The OpenNote LAN advertisement stopped");
         pollfd incoming{listener, POLLIN, 0};
         const int available = poll(&incoming, 1, 250);
         if (available == 0 || (available < 0 && errno == EINTR)) continue;
@@ -672,6 +683,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    advertisement.stop();
     admin.stop();
     close(listener);
     listener = -1;

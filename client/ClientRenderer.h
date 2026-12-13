@@ -12,6 +12,7 @@
 #include "BoardInspector.h"
 #include "BoardUIState.h"
 #include "ClientImageCache.h"
+#include "LanDiscovery.h"
 #include "imgui.h"
 #include <array>
 #include <string>
@@ -114,12 +115,14 @@ public:
         std::string message;
         bool connecting = false;
         bool tls = false;
+        bool nearby = false;
         std::array<char, 33> username{};
         std::array<char, 1025> password{};
     };
 
     GLFWwindow* initialize(int width, int height, const char* title);
-    ConnectionAction renderConnection(ConnectionForm& form, const Settings& settings, bool hasDrafts);
+    ConnectionAction renderConnection(ConnectionForm& form, const Settings& settings, bool hasDrafts,
+                                      const LanBrowser& nearby);
     bool updateAndRender(BoardState& board, BoardCommandHandler& commandHandler, const ServerEndpoint& endpoint);
     void resetSession();
     void showInvite(uint32_t board, int64_t id, std::string code);

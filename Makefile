@@ -37,7 +37,7 @@ endif
 IMGUI_SRCS = imgui/imgui.cpp imgui/imgui_draw.cpp imgui/imgui_tables.cpp imgui/imgui_widgets.cpp \
              imgui/backends/imgui_impl_glfw.cpp imgui/backends/imgui_impl_opengl3.cpp
 IMGUI_OBJS = $(IMGUI_SRCS:.cpp=.o)
-SHARED_OBJS = shared/CardImage.o shared/PacketTransport.o
+SHARED_OBJS = shared/CardImage.o shared/PacketTransport.o shared/LanDiscovery.o
 
 SERVER_OBJS = server/OpenNoteServer.o server/ServerBoardCommandProcessor.o server/BoardDatabase.o \
               server/ServerLogging.o server/ServerConfig.o server/ServerBackup.o server/AdminServer.o \
@@ -51,6 +51,10 @@ all: OpenNoteServer OpenNoteClient
 
 package-linux: all
 	bash packaging/linux/package.sh
+
+build/discovery-smoke: tests/discovery_smoke.cpp shared/LanDiscovery.o
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ $^
 
 # Build the Server exe
 OpenNoteServer: $(SERVER_OBJS) $(SHARED_OBJS)
@@ -67,6 +71,7 @@ $(SERVER_OBJS): shared/BoardStructs.h shared/ClientSettings.h server/ServerBoard
                 server/BoardDatabase.h server/ServerLogging.h server/ServerConfig.h server/ServerBackup.h
 $(CLIENT_OBJS) $(SERVER_OBJS): shared/AtomicFile.h shared/ServerEndpoint.h shared/CardImage.h
 $(CLIENT_OBJS) $(SERVER_OBJS) shared/PacketTransport.o: shared/PacketTransport.h shared/AccessProtocol.h
+client/OpenNoteClient.o client/ClientRenderer.o server/OpenNoteServer.o shared/LanDiscovery.o: shared/LanDiscovery.h
 server/OpenNoteServer.o server/AccessStore.o server/ServerAccess.o: server/AccessStore.h server/ServerAccess.h
 server/OpenNoteServer.o: server/AdminServer.h
 server/AdminServer.o: server/AdminServer.h server/AdminAssets.h

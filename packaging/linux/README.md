@@ -21,7 +21,7 @@ The packaged server accepts `--config /path/to/server.json`. Use the bundled [ex
 | `log_path` | File to append to, or `null` for console output only |
 | `status_path` | Optional local JSON file with the current server status |
 | `admin` | Optional local dashboard. Defaults to `127.0.0.1:8090` when enabled |
-| `discovery.display_name` | Optional name reserved for a LAN advertisement |
+| `discovery.display_name` | Optional LAN advertisement name. Use up to 63 bytes of single-line text |
 | `tls.certificate`, `tls.private_key` | PEM certificate chain and private key for the authenticated board listener |
 | `legacy_owner` | Existing account that receives ownership of boards during the first upgrade to TLS |
 | `session_seconds` | Sign-in lifetime in seconds, from 5 to 86400. Defaults to eight hours |
@@ -33,6 +33,18 @@ When configured, the server writes an atomic status snapshot once the database a
 ### Local dashboard
 
 Add `"admin": {"listen_address": "127.0.0.1", "port": 8090}` to the server configuration. From the server host, open `http://127.0.0.1:8090/`. The dashboard uses `GET /api/status` and shows readiness, the board listener, a copyable connection address, client and board counts, the database location, and the last backup result. The admin listener accepts IPv4 loopback addresses and requires a matching local Host header.
+
+### Nearby servers
+
+Install Avahi on the Linux server and desktop client if you use discovery.
+
+```sh
+sudo apt install avahi-daemon avahi-utils
+```
+
+Set `"discovery": {"display_name": "Studio OpenNote"}` on a server with a reachable LAN listener. Avahi advertises `_opennote._tcp` with the name, port, and protocol and transport hints. In the desktop Connect screen, select **Nearby servers**, then select the server. TLS results prefill the secure profile and prompt you to sign in. Publish a certificate-matching name through `advertised_host` for TLS discovery when the certificate uses a DNS identity.
+
+Both devices need local multicast on the same network. WSL discovery depends on its networking mode and multicast reachability. Enter the host and port manually if discovery is unavailable. [WSL networking modes](https://learn.microsoft.com/en-us/windows/wsl/networking)
 
 ### Authenticated board access
 
@@ -91,4 +103,4 @@ Test restore by creating a separate instance with its own unused port and fresh 
 
 ## Local release checks
 
-From the source checkout, run `python3 tests/protocol_runner.py` for the protocol suite and `python3 tests/release_smoke.py --server PATH_TO_OPENNOTESERVER` against the packaged server. Run `python3 tests/access_smoke.py` for TLS, board roles, migrations, and the local status API.
+From the source checkout, run `python3 tests/protocol_runner.py` for the protocol suite and `python3 tests/release_smoke.py --server PATH_TO_OPENNOTESERVER` against the packaged server. Run `python3 tests/access_smoke.py` for TLS, board roles, migrations, and the local status API. Run `make build/discovery-smoke` and `build/discovery-smoke` for the DNS-SD record fixture.

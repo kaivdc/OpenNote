@@ -118,7 +118,8 @@ void ClientRenderer::beginFrame() {
 }
 
 ClientRenderer::ConnectionAction ClientRenderer::renderConnection(ConnectionForm& form,
-                                                                   const Settings& settings, bool hasDrafts) {
+                                                                   const Settings& settings, bool hasDrafts,
+                                                                   const LanBrowser& nearby) {
     beginFrame();
     ImGui::StyleColorsDark();
     const ImVec2 area = ImGui::GetIO().DisplaySize;
@@ -174,6 +175,24 @@ ClientRenderer::ConnectionAction ClientRenderer::renderConnection(ConnectionForm
         }
         ImGui::EndDisabled();
     }
+    ImGui::BeginDisabled(form.connecting);
+    ImGui::Checkbox("Nearby servers", &form.nearby);
+    if (form.nearby) {
+        if (!nearby.error().empty()) ImGui::TextWrapped("%s", nearby.error().c_str());
+        const auto servers = nearby.servers();
+        if (nearby.error().empty() && servers.empty()) ImGui::TextUnformatted("Looking for OpenNote servers on this network…");
+        for (const auto& item : servers) {
+            const auto label = item.name + "  " + endpointAddress(item.endpoint) + (item.endpoint.tls ? " (TLS)" : "");
+            if (!ImGui::Selectable(label.c_str())) continue;
+            std::snprintf(form.host.data(), form.host.size(), "%s", item.endpoint.host.c_str());
+            std::snprintf(form.port.data(), form.port.size(), "%u", static_cast<unsigned>(item.endpoint.port));
+            form.tls = item.endpoint.tls;
+            form.password.fill(0);
+            form.message.clear();
+            if (!form.tls) action = ConnectionAction::Connect;
+        }
+    }
+    ImGui::EndDisabled();
     ImGui::End();
     endFrame();
     return action;

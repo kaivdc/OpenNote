@@ -536,6 +536,7 @@ int main(int argc, char* argv[]) {
     ClientRenderer::ConnectionForm form;
     form.tls = useTls;
     ClientConnector connector;
+    LanBrowser nearby;
     ServerEndpoint endpoint;
     std::string account;
     std::unique_ptr<ClientSession> session;
@@ -647,6 +648,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (session && verifiedServer) {
+            nearby.show(false);
             if (session->commands().takeSaveAsSendFailure()) {
                 renderer.showServerError("Could not send the save request.", true);
             }
@@ -660,7 +662,9 @@ int main(int argc, char* argv[]) {
             }
         } else {
             form.connecting = connector.active() || session != nullptr;
-            const auto action = renderer.renderConnection(form, board.user_settings, !drafts.empty());
+            nearby.update();
+            const auto action = renderer.renderConnection(form, board.user_settings, !drafts.empty(), nearby);
+            nearby.show(form.nearby && !form.connecting);
             if (action == ClientRenderer::ConnectionAction::Connect) {
                 connect(form.host.data(), form.port.data());
             } else if (action == ClientRenderer::ConnectionAction::Cancel) {
