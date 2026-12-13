@@ -118,6 +118,11 @@ struct DeleteBoardCommand {
     uint32_t boardID;
 };
 
+struct BoardAccessCommand {
+    OpCode type;
+    nlohmann::json body;
+};
+
 using BoardCommand = std::variant<
     CreateCardCommand,
     DeleteCardCommand,
@@ -137,7 +142,8 @@ using BoardCommand = std::variant<
     JoinBoardCommand,
     RefreshBoardListCommand,
     CreateBoardCommand,
-    DeleteBoardCommand>;
+    DeleteBoardCommand,
+    BoardAccessCommand>;
 
 class BoardCommandHandler {
 public:

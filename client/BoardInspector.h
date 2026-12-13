@@ -10,6 +10,12 @@
 
 class BoardInspector {
 public:
+    struct TextDraft {
+        std::string text;
+        uint64_t baseRevision;
+    };
+    using TextDrafts = std::unordered_map<uint32_t, TextDraft>;
+
     void drawColorPicker(const BoardState& board, BoardCommandHandler& commandHandler);
     void drawSidebar(const BoardState& board, const ClientImageCache& imageCache, BoardCommandHandler& commandHandler,
                      const ContextMenuTarget& selection, bool& sidebarOpen);
@@ -17,6 +23,8 @@ public:
     void flushPendingText(const BoardState& board, BoardCommandHandler& commandHandler);
     // Keeps a rejected text draft and displays the latest server version
     void markTextConflict(uint32_t cardID, const std::string& serverText, uint64_t textRevision);
+    TextDrafts releaseDrafts(const BoardState& board);
+    void restoreDrafts(const BoardState& board, TextDrafts drafts);
     void applyTheme(const BoardTheme& theme);
 
     BoardTheme displayTheme(const BoardState& board) const;

@@ -1,51 +1,33 @@
-#include <iostream>
-#include <stdio.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <netdb.h>
-#include <cstring>
-#include <cstdlib>
-#include <bit>
-#include <cerrno>
-#include <exception>
-#include <chrono>
-#include <mutex>
-#include <queue>
-#include <thread>
-#include <utility>
-#include "BoardStructs.h"
+#include "ClientConnection.h"
 #include "ClientRenderer.h"
-#include "LocalBoardCommandHandler.h"
-#include "ClientSettings.h"
-#include "PacketCreation.h"
+
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <thread>
+#include <tuple>
+#include <utility>
 
 using namespace std;
 using json = nlohmann::json;
 
-constexpr int DEFAULT_SERVER_PORT = 5432; // default port when no port is provided
-#define MAX_LINE 256
-#define STDIN 0
+using DraftKey = std::tuple<std::string, std::uint16_t, bool, std::string, std::uint32_t, std::string>;
+using DraftsByBoard = std::map<DraftKey, BoardInspector::TextDrafts>;
 
-struct ReceivedPacket {
-    uint8_t opcode;
-    string payload;
-};
+DraftKey draftKey(const ServerEndpoint& endpoint, const std::string& account, const BoardState& board) {
+    return {endpoint.host, endpoint.port, endpoint.tls, account, board.boardID, board.createdAt};
+}
 
-mutex receivedPacketsMutex;
-queue<ReceivedPacket> receivedPackets;
-
-bool readExact(int sock, char* buffer, size_t bytesToRead);
-void queueReceivedPacket(uint8_t opcode, string payload);
-queue<ReceivedPacket> takeReceivedPackets();
-void clientReceivingLoop(long childSocket);
-Card cardFromJSON(const json& cardJSON);
-Connector connectorFromJSON(const json& connectorJSON);
-bool replaceBoardFromSnapshot(BoardState& board, const json& snapshot);
-void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHandler,
-                         ClientRenderer& renderer, const ReceivedPacket& packet);
+void retainDrafts(DraftsByBoard& drafts, ClientRenderer& renderer, const ServerEndpoint& endpoint,
+                  const std::string& account, const BoardState& board) {
+    auto active = renderer.releaseDrafts(board);
+    if (!active.empty() && board.boardID != 0) drafts[draftKey(endpoint, account, board)] = std::move(active);
+}
 
 // Identifies packet types that carry a board revision
 bool isBoardMutationPacket(uint8_t opcode) {
@@ -63,186 +45,6 @@ bool isBoardMutationPacket(uint8_t opcode) {
             return true;
         default:
             return false;
-    }
-}
-
-// Reads the requested number of bytes, handling partial TCP reads
-bool readExact(int sock, char* buffer, size_t bytesToRead) {
-    size_t bytesRead = 0;
-    while (bytesRead < bytesToRead) {
-        ssize_t result = recv(sock, buffer + bytesRead, bytesToRead - bytesRead, 0);
-        if (result < 0 && errno == EINTR) {
-            continue;
-        }
-        if(result <= 0) {
-            // socket connection closed or erroring
-            return false;
-        }
-        bytesRead += result;
-    }
-    return true;
-}
-
-// Adds one received packet to the queue for the main thread
-void queueReceivedPacket(uint8_t opcode, string payload) {
-    lock_guard<mutex> lock(receivedPacketsMutex);
-    receivedPackets.push({opcode, std::move(payload)});
-}
-
-// Returns the packets waiting for the main thread to apply
-queue<ReceivedPacket> takeReceivedPackets() {
-    lock_guard<mutex> lock(receivedPacketsMutex);
-    queue<ReceivedPacket> pendingPackets;
-    pendingPackets.swap(receivedPackets);
-    return pendingPackets;
-}
-
-// Reads packets from the server and queues them for the main thread
-void clientReceivingLoop(long childSocket)
-{
-    char headerBuf[5];
-
-    while (1)
-    {
-        if (!readExact(childSocket, headerBuf, 5)) {
-            cerr << "[Client] : Disconnected or header read failed. \n";
-            break;
-        }
-        else
-        {
-            uint8_t msgType = static_cast<uint8_t>(headerBuf[0]);
-
-            uint32_t networkLen;
-            memcpy(&networkLen, &headerBuf[1], 4);
-            // network to host
-            uint32_t payloadLen = ntohl(networkLen);
-
-            if(payloadLen > MAX_PACKET_PAYLOAD_BYTES) // if > 10 MB
-            {
-                cerr << "[ERROR] : Payload length exceeds 10MB. \n";
-                break;
-            }
-            else
-            {
-                vector<char> payloadBuf(payloadLen);
-                if(payloadLen > 0 && !readExact(childSocket, payloadBuf.data(), payloadLen)) {
-                    cerr << "[ERROR] : Failed to read full payload stream. \n";
-                    break;
-                }
-                else
-                {
-                    string payloadStr(payloadBuf.begin(), payloadBuf.end());
-
-                    switch (msgType) {
-                        case static_cast<uint8_t>(OpCode::HEARTBEAT): // HEARTBEAT (ping/pong)
-                        {
-                          std::cout << "[Client] : Received HEARTBEAT\n";
-                          break;
-                        }
-                        case static_cast<uint8_t>(OpCode::MOVE_CARD): // MOVE_CARD
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::EDIT_CARD_CONTENT): // EDIT_CARD_CONTENT
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::CREATE_CARD): // CREATE_CARD
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::DELETE_CARD): // DELETE_CARD
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::CREATE_CONNECTOR): // CREATE_CONNECTOR
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::EDIT_CONNECTOR): // EDIT_CONNECTOR
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::DELETE_CONNECTOR): // DELETE_CONNECTOR
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::DELETE_OBJECTS):
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::EDIT_BOARD_THEME):
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::BRING_CARD_TO_FRONT):
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::OBJECT_SELECTION):
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::DISCONNECT): // DISCONNECT
-                        {
-                            std::cout << "[Client] : Received explicit DISCONNECT\n";
-                            return;
-                        }
-                        case static_cast<uint8_t>(OpCode::SYNC_BOARD): // SYNC_BOARD
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::BOARD_SAVED):
-                        case static_cast<uint8_t>(OpCode::BOARD_LIST):
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::CLIENT_CONNECTED): // CLIENT_CONNECTED
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::CLIENT_DISCONNECTED): // CLIENT_DISCONNECTED
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        case static_cast<uint8_t>(OpCode::ERROR):
-                        {
-                            queueReceivedPacket(msgType, std::move(payloadStr));
-                            break;
-                        }
-                        default:
-                        {
-                            const json errorReport = {
-                                {"errCode", 400},
-                                {"errorMsg", "The server sent an unknown opcode."},
-                                {"unknownOpcode", static_cast<unsigned int>(msgType)}
-                            };
-                            if (!sendPacket(childSocket, static_cast<uint8_t>(OpCode::ERROR), errorReport.dump())) {
-                                std::cerr << "[ERROR] : Failed to report an unknown server opcode.\n";
-                            }
-                            std::cerr << "[ERROR] : Unknown opcode received from server: "
-                                      << static_cast<unsigned int>(msgType) << "\n";
-                            break;
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -283,6 +85,7 @@ bool replaceBoardFromSnapshot(BoardState& board, const json& snapshot) {
     BoardState updatedBoard;
     updatedBoard.boardID = snapshot.at("boardID").get<uint32_t>();
     updatedBoard.revision = snapshot.value("revision", uint64_t{0});
+    updatedBoard.role = boardRole(snapshot.value("role", std::string("owner")));
     updatedBoard.boardName = snapshot.value("boardName", string{});
     updatedBoard.createdAt = snapshot.value("createdAt", string{});
     updatedBoard.lastEditedAt = snapshot.value("lastEditedAt", string{});
@@ -310,9 +113,30 @@ bool replaceBoardFromSnapshot(BoardState& board, const json& snapshot) {
     return true;
 }
 
+BoardList parseBoardList(const std::string& body) {
+    const json payload = json::parse(body);
+    const auto& boards = payload.at("boards");
+    if (!boards.is_array()) throw std::runtime_error("Invalid OpenNote board list.");
+
+    BoardList result;
+    for (const auto& item : boards) {
+        const auto name = item.at("boardName").get<std::string>();
+        BoardInfo info;
+        info.boardID = item.at("boardID").get<std::uint32_t>();
+        if (name.empty() || info.boardID == 0) throw std::runtime_error("Invalid OpenNote board entry.");
+        info.createdAt = item.value("createdAt", std::string{});
+        info.lastEditedAt = item.value("lastEditedAt", std::string{});
+        if (item.contains("theme")) info.theme = item.at("theme").get<BoardTheme>();
+        info.role = boardRole(item.value("role", std::string("owner")));
+        result.emplace(name, std::move(info));
+    }
+    return result;
+}
+
 // Applies a board snapshot and server status packets to the local board
 void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHandler,
-                         ClientRenderer& renderer, const ReceivedPacket& packet) {
+                         ClientRenderer& renderer, const ReceivedPacket& packet,
+                         const ServerEndpoint& endpoint, const std::string& account, DraftsByBoard& drafts) {
     try {
         const bool hasBoardRevision = isBoardMutationPacket(packet.opcode) ||
             packet.opcode == static_cast<uint8_t>(OpCode::BOARD_SAVED);
@@ -352,7 +176,16 @@ void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHan
         switch (packet.opcode) {
             case static_cast<uint8_t>(OpCode::SYNC_BOARD): {
                 json snapshot = json::parse(packet.payload);
-                if (replaceBoardFromSnapshot(board, snapshot)) {
+                BoardState synced;
+                synced.user_settings = board.user_settings;
+                if (replaceBoardFromSnapshot(synced, snapshot)) {
+                    const bool changedBoard = draftKey(endpoint, account, board) != draftKey(endpoint, account, synced);
+                    if (changedBoard) retainDrafts(drafts, renderer, endpoint, account, board);
+                    board = std::move(synced);
+                    if (changedBoard) {
+                        auto saved = drafts.extract(draftKey(endpoint, account, board));
+                        if (!saved.empty()) renderer.restoreDrafts(board, std::move(saved.mapped()));
+                    }
                     commandHandler.setBoardReady(true);
                     renderer.clearSelection();
                     renderer.clearRemoteSelections();
@@ -372,34 +205,27 @@ void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHan
                 cout << "[CLIENT] : Board saved as " << board.boardName << ".\n";
                 break;
             }
-            case static_cast<uint8_t>(OpCode::BOARD_LIST): {
-                json payload = json::parse(packet.payload);
-                if (!payload.is_object() || !payload.contains("boards") || !payload["boards"].is_array()) {
-                    cerr << "[ERROR] : Invalid board list from server.\n";
-                    break;
-                }
-
-                BoardList boardList;
-                for (const json& boardJSON : payload["boards"]) {
-                    if (!boardJSON.is_object() || !boardJSON.contains("boardName") ||
-                        !boardJSON["boardName"].is_string()) {
-                        continue;
-                    }
-                    const string boardName = boardJSON["boardName"].get<string>();
-                    BoardInfo boardInfo;
-                    boardInfo.boardID = boardJSON.value("boardID", 0u);
-                    boardInfo.createdAt = boardJSON.value("createdAt", string{});
-                    boardInfo.lastEditedAt = boardJSON.value("lastEditedAt", string{});
-                    if (boardJSON.contains("theme")) {
-                        boardInfo.theme = boardJSON.at("theme").get<BoardTheme>();
-                    }
-                    if (!boardName.empty() && boardInfo.boardID > 0) {
-                        boardList.emplace(boardName, boardInfo);
-                    }
-                }
-                renderer.setAvailableBoards(boardList);
+            case static_cast<uint8_t>(OpCode::BOARD_LIST):
+                renderer.setAvailableBoards(parseBoardList(packet.payload));
+                break;
+            case static_cast<uint8_t>(OpCode::ISSUE_INVITE): {
+                const auto reply = json::parse(packet.payload);
+                renderer.showInvite(reply.at("boardID").get<uint32_t>(), reply.at("inviteID").get<int64_t>(),
+                                    reply.at("code").get<string>());
                 break;
             }
+            case static_cast<uint8_t>(OpCode::REVOKE_INVITE): {
+                const auto reply = json::parse(packet.payload);
+                renderer.confirmInviteRevoked(reply.at("boardID").get<uint32_t>(), reply.at("inviteID").get<int64_t>());
+                break;
+            }
+            case static_cast<uint8_t>(OpCode::REDEEM_INVITE): {
+                const auto reply = json::parse(packet.payload);
+                commandHandler.handle(JoinBoardCommand{reply.at("boardID").get<uint32_t>()});
+                break;
+            }
+            case static_cast<uint8_t>(OpCode::SET_BOARD_MEMBER):
+                break;
             case static_cast<uint8_t>(OpCode::CREATE_CARD): {
                 Card card = cardFromJSON(json::parse(packet.payload));
                 board.cards[card.cardID] = card;
@@ -662,6 +488,7 @@ void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHan
               break;
             }
             default:
+                commandHandler.reportUnknownOpcode(packet.opcode);
                 break;
         }
         if (shouldApplyRevision) board.revision = receivedRevision;
@@ -671,129 +498,185 @@ void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHan
     }
 }
 
-int main(int argc, char *argv[])
-{
-  std::cout << "[DEBUG] Main started! argc = " << argc << "\n" << std::flush;
-  if (argc < 2 || argc > 3) {
-    std::cerr << "Usage: " << argv[0] << " <server_host> [port]\n";
-    return 1;
-  }
-
-  int serverPort = DEFAULT_SERVER_PORT;
-  if (argc == 3) {
-    char* portEnd = nullptr;
-    errno = 0;
-    const long parsedPort = std::strtol(argv[2], &portEnd, 10);
-    if (errno != 0 || portEnd == argv[2] || *portEnd != '\0' || parsedPort < 1 || parsedPort > 65535) {
-      std::cerr << "[ERROR] : Port must be a number between 1 and 65535.\n";
-      return 1;
+int main(int argc, char* argv[]) {
+    const auto usage = [&] { std::cout << "Usage: " << argv[0] << " [--tls] [--ca FILE] [HOST [PORT]]\n"; };
+    bool useTls = false;
+    std::string caFile;
+    if (const char* configured = std::getenv("OPENNOTE_CA_FILE")) caFile = configured;
+    std::vector<const char*> arguments;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view option(argv[i]);
+        if (option == "--help") { usage(); return 0; }
+        if (option == "--tls") {
+            useTls = true;
+        } else if (option == "--ca" && i + 1 < argc) {
+            caFile = argv[++i];
+            useTls = true;
+        } else if (option.starts_with('-')) {
+            usage();
+            return 1;
+        } else {
+            arguments.push_back(argv[i]);
+        }
     }
-    serverPort = static_cast<int>(parsedPort);
-  }
-
-  struct addrinfo addressHints{};
-  addressHints.ai_family = AF_INET;
-  addressHints.ai_socktype = SOCK_STREAM;
-  struct addrinfo* serverAddresses = nullptr;
-  const string serverPortText = to_string(serverPort);
-  const int lookupResult = getaddrinfo(argv[1], serverPortText.c_str(), &addressHints, &serverAddresses);
-  if (lookupResult != 0) {
-    std::cerr << "[ERROR] : Could not resolve server address: " << gai_strerror(lookupResult) << "\n";
-    return 1;
-  }
-
-  int s = -1;
-  int connectionError = 0;
-  for (struct addrinfo* address = serverAddresses; address != nullptr; address = address->ai_next) {
-    s = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
-    if (s < 0) {
-      connectionError = errno;
-      continue;
+    if (arguments.size() > 2) {
+        usage();
+        return 1;
     }
-    if (connect(s, address->ai_addr, address->ai_addrlen) == 0) {
-      break;
-    }
-    connectionError = errno;
-    close(s);
-    s = -1;
-  }
-  freeaddrinfo(serverAddresses);
-  if (s < 0) {
-    errno = connectionError;
-    perror("select client: connect");
-    return 1;
-  }
-  std::cout << "[CLIENT] :  Connected to OpenNote Server successfully!\n";
+    std::signal(SIGPIPE, SIG_IGN);
 
-    Settings user_settings;
-    user_settings.loadFromFile("settings.json");
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
 
-    // Initialize render window
+    BoardState board;
+    board.user_settings.loadFromFile();
     ClientRenderer renderer;
-    GLFWwindow* window = renderer.initialize(1280, 720, "OpenNote");
-    if (!window) {
-        std::cerr << "[ERROR] :  Failed to init renderer window.\n";
-        close(s);
-        return 1;
+    if (!renderer.initialize(1280, 720, "OpenNote")) return 1;
+
+    ClientRenderer::ConnectionForm form;
+    form.tls = useTls;
+    ClientConnector connector;
+    ServerEndpoint endpoint;
+    std::string account;
+    std::unique_ptr<ClientSession> session;
+    std::unique_ptr<ClientSession> closingSession;
+    DraftsByBoard drafts;
+    bool verifiedServer = false;
+    Clock::time_point handshakeDeadline;
+    Clock::time_point closeDeadline;
+    Clock::time_point nextHeartbeat;
+
+    const auto connect = [&](std::string_view host, std::string_view portText) {
+        form.message.clear();
+        const auto port = parseServerPort(portText);
+        if (!port) {
+            form.message = "Enter a port from 1 to 65535.";
+            return;
+        }
+        if (!validServerHost(host)) {
+            form.message = "Enter a hostname or IPv4 address.";
+            return;
+        }
+        if (form.tls && (form.username[0] == '\0' || form.password[0] == '\0')) {
+            form.message = "Enter your account and password.";
+            return;
+        }
+        endpoint = {std::string(host), *port, form.tls};
+        account = endpoint.tls ? std::string(form.username.data()) : "";
+        ClientLogin login{account, endpoint.tls ? std::string(form.password.data()) : "", caFile};
+        form.password.fill(0);
+        connector.start(endpoint, std::move(login), form.message);
+    };
+
+    const auto disconnect = [&](bool graceful) {
+        retainDrafts(drafts, renderer, endpoint, account, board);
+        auto settings = std::move(board.user_settings);
+        board = BoardState{};
+        board.user_settings = std::move(settings);
+        verifiedServer = false;
+        renderer.resetSession();
+        if (graceful && !session->ended()) {
+            session->beginClose();
+            closingSession = std::move(session);
+            closeDeadline = Clock::now() + 750ms;
+        } else {
+            session.reset();
+        }
+    };
+
+    if (!arguments.empty()) {
+        const char* portText = arguments.size() == 2 ? arguments[1] : "5432";
+        std::snprintf(form.host.data(), form.host.size(), "%s", arguments[0]);
+        std::snprintf(form.port.data(), form.port.size(), "%s", portText);
+        if (!form.tls) connect(arguments[0], portText);
     }
 
-    // Initialize the local board while waiting for the server snapshot
-    BoardState localBoard;
-    localBoard.user_settings = user_settings;
-    localBoard.boardID = 0;
-    LocalBoardCommandHandler localCommandHandler(s);
-    localCommandHandler.setBoardReady(false);
-    
-    // Start receiving thread
-    std::thread receivingThread;
-    try {
-        receivingThread = std::thread(clientReceivingLoop, static_cast<long>(s));
-    } catch (const std::exception& e) {
-        std::cerr << "[ERROR] Failed to create receiving thread: " << e.what() << "\n";
-        close(s);
-        renderer.shutdown();
-        return 1;
-    }
-
-    // Ask the server for boards available to select
-    localCommandHandler.handle(RefreshBoardListCommand{});
-
-    // Main rendering loop
-    auto nextHeartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (!renderer.shouldClose()) {
-        queue<ReceivedPacket> pendingPackets = takeReceivedPackets();
-        while (!pendingPackets.empty()) {
-            applyReceivedPacket(localBoard, localCommandHandler, renderer, pendingPackets.front());
-            pendingPackets.pop();
+        if (closingSession && (closingSession->ended() || Clock::now() >= closeDeadline)) {
+            closingSession.reset();
         }
-        if (localCommandHandler.takeSaveAsSendFailure()) {
-            renderer.showServerError("Could not send save request.", true);
+        if (auto result = connector.takeResult()) {
+            if (!result->socket) {
+                form.message = std::move(result->error);
+            } else {
+                try {
+                    session = std::make_unique<ClientSession>(std::move(*result));
+                    handshakeDeadline = Clock::now() + 5s;
+                    session->commands().handle(RefreshBoardListCommand{});
+                } catch (const std::exception& error) {
+                    session.reset();
+                    form.message = std::string("Could not start the connection: ") + error.what();
+                }
+            }
         }
 
-        renderer.updateAndRender(localBoard, localCommandHandler);
-        if (std::chrono::steady_clock::now() >= nextHeartbeat) {
-            localCommandHandler.sendHeartbeat();
-            nextHeartbeat = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        if (session) {
+            auto packets = session->takePackets();
+            while (session && !packets.empty()) {
+                const auto& packet = packets.front();
+                if (verifiedServer) {
+                    applyReceivedPacket(board, session->commands(), renderer, packet, endpoint, account, drafts);
+                } else {
+                    try {
+                        if (packet.opcode != static_cast<std::uint8_t>(OpCode::BOARD_LIST)) {
+                            throw std::runtime_error("Expected a board list.");
+                        }
+                        renderer.setAvailableBoards(parseBoardList(packet.payload));
+                        board.user_settings.rememberServer(endpoint);
+                        board.user_settings.saveToFile();
+                        nextHeartbeat = Clock::now() + 30s;
+                        verifiedServer = true;
+                        std::cout << "[CLIENT] Connected to " << endpointAddress(endpoint) << std::endl;
+                    } catch (const std::exception&) {
+                        form.message = "This server did not provide a valid OpenNote board list.";
+                        disconnect(false);
+                    }
+                }
+                packets.pop();
+            }
+        }
+        if (session && session->ended()) {
+            form.message = verifiedServer
+                ? session->endReason()
+                : "The connection closed before an OpenNote board list arrived.";
+            std::cout << "[CLIENT] " << form.message << std::endl;
+            disconnect(false);
+        } else if (session && !verifiedServer && Clock::now() >= handshakeDeadline) {
+            form.message = "The server did not respond with an OpenNote board list in time.";
+            disconnect(false);
+        }
+
+        if (session && verifiedServer) {
+            if (session->commands().takeSaveAsSendFailure()) {
+                renderer.showServerError("Could not send the save request.", true);
+            }
+            if (Clock::now() >= nextHeartbeat) {
+                session->commands().sendHeartbeat();
+                nextHeartbeat = Clock::now() + 30s;
+            }
+            if (renderer.updateAndRender(board, session->commands(), endpoint)) {
+                form.message.clear();
+                disconnect(true);
+            }
+        } else {
+            form.connecting = connector.active() || session != nullptr;
+            const auto action = renderer.renderConnection(form, board.user_settings, !drafts.empty());
+            if (action == ClientRenderer::ConnectionAction::Connect) {
+                connect(form.host.data(), form.port.data());
+            } else if (action == ClientRenderer::ConnectionAction::Cancel) {
+                connector.cancel();
+                if (session) disconnect(false);
+                form.message.clear();
+            }
         }
     }
 
-    if (!localCommandHandler.sendDisconnect()) {
-        std::cerr << "[WARN] : Failed to send disconnect packet.\n";
+    connector.cancel();
+    if (session) disconnect(verifiedServer);
+    while (closingSession && !closingSession->ended() && Clock::now() < closeDeadline) {
+        std::this_thread::sleep_for(10ms);
     }
-    localCommandHandler.stopSending();
-    shutdown(s, SHUT_WR);
-    if (receivingThread.joinable())
-    {
-      receivingThread.join();
-    }
-    close(s);
-
-    if (!window) {
-        return -1;
-    }
-
-
-
+    closingSession.reset();
     renderer.shutdown();
     return 0;
 }

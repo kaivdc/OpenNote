@@ -6,7 +6,7 @@ Build the archive on the Linux distribution and architecture you intend to suppo
 
 ## Launch the desktop client
 
-Run the extracted `OpenNoteClient` from any working directory. Pass a host and port to connect. The launcher stores client settings under `${XDG_CONFIG_HOME:-$HOME/.config}/opennote`. To carry forward your existing preferences, copy the old `settings.json` to that directory before the first packaged launch. Set `OPENNOTE_CONFIG_DIR` for an alternate client settings directory.
+Run the extracted `OpenNoteClient` from any working directory. Enter a hostname or IPv4 address and port. You can also pass `HOST [PORT]` to connect automatically. The launcher stores client settings under `${XDG_CONFIG_HOME:-$HOME/.config}/opennote`. To carry forward your existing preferences, copy the old `settings.json` to that directory before the first packaged launch. Set `OPENNOTE_CONFIG_DIR` for an alternate client settings directory.
 
 ## Configure the server
 
@@ -61,7 +61,13 @@ Use a certificate for the DNS name or IP that clients enter and set `advertised_
 
 Back up an existing database before its first authenticated start. The upgrade assigns ownership transactionally and preserves board IDs and contents. Once upgraded, the database requires TLS. Give the service account read access to the PEM files and restrict private-key access. The TLS listener requires sign-in and can be used with or without the local dashboard.
 
-Use a client that supports the OpenNote version 1 access protocol to connect to the TLS listener.
+In the desktop Connect screen, select **Secure connection** and enter the host, port, account and password. You can also launch a prefilled connection. For a certificate issued by a private CA, add `--ca /path/to/ca.pem` or set `OPENNOTE_CA_FILE` to that file.
+
+```sh
+./OpenNoteClient --tls notes.example.org 5432
+```
+
+Board owners can issue and revoke single-use viewer or editor invites under **Board access**, and can change or remove members by account name. Share the server address and invitation code with an account the host has created. The recipient signs in and redeems the code from the board picker.
 
 ## Install as an unprivileged service
 

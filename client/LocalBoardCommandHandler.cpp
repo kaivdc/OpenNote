@@ -1,11 +1,11 @@
 #include "LocalBoardCommandHandler.h"
-#include "PacketCreation.h"
 
 #include <iostream>
+#include <sys/socket.h>
 #include <utility>
 
 // Connects the handler to the server socket
-LocalBoardCommandHandler::LocalBoardCommandHandler(int socket) : socket(socket) {
+LocalBoardCommandHandler::LocalBoardCommandHandler(PacketTransport& transport) : transport(transport) {
     sendingThread = std::thread(&LocalBoardCommandHandler::sendingLoop, this);
 }
 
@@ -26,6 +26,10 @@ bool LocalBoardCommandHandler::queuePacket(uint8_t opcode, string payload, bool 
         if (stoppingSender) {
             return false;
         }
+        if (payload.size() > MAX_PACKET_PAYLOAD_BYTES) {
+            if (isSaveAsRequest) saveAsSendFailed = true;
+            return false;
+        }
         outgoingPackets.push({opcode, std::move(payload), isSaveAsRequest});
     }
     outgoingQueueChanged.notify_one();
@@ -42,32 +46,51 @@ void LocalBoardCommandHandler::sendingLoop() {
                 return stoppingSender || !outgoingPackets.empty();
             });
             if (outgoingPackets.empty()) {
+                if (!transport.encrypted()) shutdown(transport.socket(), SHUT_WR);
                 return;
             }
             packet = std::move(outgoingPackets.front());
             outgoingPackets.pop();
         }
 
-        if (!sendPacket(socket, packet.opcode, packet.payload)) {
+        if (!transport.writeFrame(packet.opcode, packet.payload,
+                                  PacketTransport::Clock::now() + std::chrono::seconds(10))) {
             std::cerr << "[ERROR] : Failed to send packet.\n";
-            if (packet.isSaveAsRequest) {
+            {
                 std::lock_guard<std::mutex> lock(outgoingQueueMutex);
-                saveAsSendFailed = true;
+                if (packet.isSaveAsRequest) saveAsSendFailed = true;
+                stoppingSender = true;
+                outgoingPackets = {};
             }
+            shutdown(transport.socket(), SHUT_RDWR);
+            return;
         }
     }
 }
 
-// Stops the sender after it finishes queued packets
-void LocalBoardCommandHandler::stopSending() {
+void LocalBoardCommandHandler::finishSending() {
     {
         std::lock_guard<std::mutex> lock(outgoingQueueMutex);
         stoppingSender = true;
     }
     outgoingQueueChanged.notify_one();
+}
+
+void LocalBoardCommandHandler::stopSending(bool discardPending) {
+    if (discardPending) {
+        std::lock_guard<std::mutex> lock(outgoingQueueMutex);
+        outgoingPackets = {};
+    }
+    finishSending();
     if (sendingThread.joinable()) {
         sendingThread.join();
     }
+}
+
+void LocalBoardCommandHandler::reportUnknownOpcode(std::uint8_t opcode) {
+    queueBoardCommand(OpCode::ERROR, {{"errCode", 400},
+                                     {"errorMsg", "The server sent an unknown opcode."},
+                                     {"unknownOpcode", opcode}});
 }
 
 // Adds a heartbeat packet to the outgoing queue
@@ -102,8 +125,13 @@ void LocalBoardCommandHandler::handle(const BoardCommand& command) {
     if (!boardReady && !std::holds_alternative<JoinBoardCommand>(command) &&
         !std::holds_alternative<RefreshBoardListCommand>(command) &&
         !std::holds_alternative<CreateBoardCommand>(command) &&
+        !std::holds_alternative<BoardAccessCommand>(command) &&
         !std::holds_alternative<DeleteBoardCommand>(command)) return;
     std::visit([this](const auto& typedCommand) { apply(typedCommand); }, command);
+}
+
+void LocalBoardCommandHandler::apply(const BoardAccessCommand& command) {
+    queueBoardCommand(command.type, command.body);
 }
 
 // Enables board commands after the server snapshot is loaded

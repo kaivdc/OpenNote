@@ -1,4 +1,5 @@
 #include "ClientRenderer.h"
+#include "imgui_internal.h"
 #include "imgui.h"
 #include "backends/imgui_impl_glfw.h"
 #include "backends/imgui_impl_opengl3.h"
@@ -95,6 +96,8 @@ GLFWwindow* ClientRenderer::initialize(int width, int height, const char* title)
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO(); (void)io;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    imguiSettingsPath = (Settings::directory() / "imgui.ini").string();
+    io.IniFilename = imguiSettingsPath.c_str();
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
@@ -106,12 +109,79 @@ GLFWwindow* ClientRenderer::initialize(int width, int height, const char* title)
     return window;
 }
 
-void ClientRenderer::updateAndRender(BoardState& board, BoardCommandHandler& commandHandler) {
+void ClientRenderer::beginFrame() {
     glfwPollEvents();
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
+}
+
+ClientRenderer::ConnectionAction ClientRenderer::renderConnection(ConnectionForm& form,
+                                                                   const Settings& settings, bool hasDrafts) {
+    beginFrame();
+    ImGui::StyleColorsDark();
+    const ImVec2 area = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowPos(ImVec2(area.x * 0.5f, area.y * 0.45f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::clamp(area.x - 32.0f, 200.0f, 460.0f), 0.0f));
+    ImGui::Begin("Connect to a server", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
+                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove);
+
+    ConnectionAction action = ConnectionAction::None;
+    ImGui::BeginDisabled(form.connecting);
+    ImGui::TextUnformatted("Host or IP address");
+    ImGui::SetNextItemWidth(-1.0f);
+    const bool submitHost = ImGui::InputTextWithHint("##host", "localhost", form.host.data(), form.host.size(),
+                                                     ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::TextUnformatted("Port");
+    ImGui::SetNextItemWidth(100.0f);
+    const bool submitPort = ImGui::InputText("##port", form.port.data(), form.port.size(),
+                                             ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::Checkbox("Secure connection", &form.tls);
+    bool submitPassword = false;
+    if (form.tls) {
+        ImGui::SetNextItemWidth(220.0f);
+        ImGui::InputText("Account", form.username.data(), form.username.size());
+        ImGui::SetNextItemWidth(220.0f);
+        submitPassword = ImGui::InputText("Password", form.password.data(), form.password.size(),
+                                          ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+    }
+    if (ImGui::Button(form.tls ? "Sign in and connect" : "Connect") || submitHost || submitPort || submitPassword) {
+        action = ConnectionAction::Connect;
+    }
+    ImGui::EndDisabled();
+
+    if (form.connecting) {
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape)) action = ConnectionAction::Cancel;
+        ImGui::TextUnformatted("Connecting...");
+    }
+    if (!form.message.empty()) ImGui::TextWrapped("%s", form.message.c_str());
+    if (hasDrafts) ImGui::TextWrapped("Unsaved drafts are available when you reopen their original boards.");
+    if (!settings.recentServers.empty()) {
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Recent servers");
+        ImGui::BeginDisabled(form.connecting);
+        for (const auto& endpoint : settings.recentServers) {
+            const auto label = endpointAddress(endpoint) + (endpoint.tls ? " (TLS)" : "");
+            if (ImGui::Selectable(label.c_str())) {
+                std::snprintf(form.host.data(), form.host.size(), "%s", endpoint.host.c_str());
+                std::snprintf(form.port.data(), form.port.size(), "%u", static_cast<unsigned>(endpoint.port));
+                form.tls = endpoint.tls;
+                form.password.fill(0);
+                if (!endpoint.tls) action = ConnectionAction::Connect;
+            }
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::End();
+    endFrame();
+    return action;
+}
+
+bool ClientRenderer::updateAndRender(BoardState& board, BoardCommandHandler& commandHandler,
+                                     const ServerEndpoint& endpoint) {
+    beginFrame();
 
     // Apply the board theme to the ImGui elements
     inspector.applyTheme(inspector.displayTheme(board));
@@ -132,8 +202,22 @@ void ClientRenderer::updateAndRender(BoardState& board, BoardCommandHandler& com
 
     ImGui::Begin("board Root", nullptr, window_flags);
 
+    const bool switchServer = ImGui::Button("Switch server");
+    ImGui::SameLine();
+    const std::string connection = endpointAddress(endpoint) + (endpoint.tls ? " (TLS)" : "");
+    ImGui::TextUnformatted(connection.c_str());
+    if (!showingBoardSelection && board.boardID != 0 && endpoint.tls) {
+        ImGui::SameLine();
+        if (board.role == BoardRole::Owner) {
+            if (ImGui::Button("Board access")) ImGui::OpenPopup("Board access options");
+            drawBoardAccess(board, commandHandler);
+        } else {
+            ImGui::TextUnformatted(board.role == BoardRole::Viewer ? "View only" : "Editor");
+        }
+    }
+
     if (showingBoardSelection || board.boardID == 0) {
-        drawBoardSelectionScreen(commandHandler, board.user_settings);
+        drawBoardSelectionScreen(commandHandler, board.user_settings, endpoint.tls);
     } else {
     // Info bar
     if (ImGui::BeginChild("Toolbar", ImVec2(0, 45), true)) {
@@ -177,11 +261,16 @@ void ClientRenderer::updateAndRender(BoardState& board, BoardCommandHandler& com
 
     // Theme color picker. Drawn before input so a request made this frame opens
     // on the next frame (avoids the click that requested it instantly closing it).
-    inspector.drawColorPicker(board, commandHandler);
+    if (board.role != BoardRole::Viewer) inspector.drawColorPicker(board, commandHandler);
 
     // Update
-    handleInput(board, commandHandler, boardCenter, isHovered);
-    processDroppedFiles(board, commandHandler);
+    if (board.role == BoardRole::Viewer) {
+        handleCameraControls(isHovered);
+        droppedPaths.clear();
+    } else {
+        handleInput(board, commandHandler, boardCenter, isHovered);
+        processDroppedFiles(board, commandHandler);
+    }
     imageCache.loadForBoard(board);
     if (dropPreviewCardID != 0) {
         auto previewCard = board.cards.find(dropPreviewCardID);
@@ -247,7 +336,11 @@ void ClientRenderer::updateAndRender(BoardState& board, BoardCommandHandler& com
         ImGui::End();
     }
 
-    // Render to screen
+    endFrame();
+    return switchServer;
+}
+
+void ClientRenderer::endFrame() {
     ImGui::Render();
     int display_w, display_h;
     glfwGetFramebufferSize(window, &display_w, &display_h);
@@ -257,6 +350,81 @@ void ClientRenderer::updateAndRender(BoardState& board, BoardCommandHandler& com
 
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     glfwSwapBuffers(window);
+}
+
+void ClientRenderer::resetSession() {
+    clearSelection();
+    clearRemoteSelections();
+    reportedSelection.clear();
+    availableBoards.clear();
+    showingBoardSelection = true;
+    nextBoardListRefreshTime = 0.0;
+    settingsSidebarOpen = false;
+    camera = {};
+    openSaveBoardAsPopup = false;
+    saveBoardNameError = false;
+    saveBoardNameErrorMessage.clear();
+    saveBoardAsRequestPending = false;
+    closeSaveBoardAsPopup = false;
+    openDeleteBoardPopup = false;
+    pendingDeleteBoardID = 0;
+    pendingDeleteBoardName.clear();
+    serverErrorMessage.clear();
+    inviteInput.fill(0);
+    memberInput.fill(0);
+    showInvite(0, 0, {});
+    if (!ImGui::GetCurrentContext()->OpenPopupStack.empty()) {
+        ImGui::ClosePopupToLevel(0, false);
+    }
+    ImGui::ClearActiveID();
+    imageCache.loadForBoard(BoardState{});
+}
+
+void ClientRenderer::showInvite(uint32_t board, int64_t id, std::string code) {
+    inviteBoard = board;
+    inviteID = id;
+    revokeInviteID = id;
+    inviteCode = std::move(code);
+}
+
+void ClientRenderer::confirmInviteRevoked(uint32_t board, int64_t id) {
+    if (board == inviteBoard && id == inviteID) showInvite(board, 0, {});
+}
+
+void ClientRenderer::drawBoardAccess(const BoardState& board, BoardCommandHandler& commandHandler) {
+    if (inviteBoard != board.boardID) showInvite(board.boardID, 0, {});
+    if (!ImGui::BeginPopupModal("Board access options", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+
+    ImGui::Combo("Invite role", &inviteRole, "Viewer\0Editor\0\0");
+    if (ImGui::Button("Create one-day invitation")) {
+        commandHandler.handle(BoardAccessCommand{OpCode::ISSUE_INVITE,
+            {{"boardID", board.boardID}, {"role", inviteRole == 0 ? "viewer" : "editor"}}});
+    }
+    if (!inviteCode.empty()) {
+        ImGui::Text("Invitation #%lld", static_cast<long long>(inviteID));
+        if (ImGui::Button("Copy invite code")) ImGui::SetClipboardText(inviteCode.c_str());
+    }
+    ImGui::InputScalar("Invitation number", ImGuiDataType_S64, &revokeInviteID);
+    ImGui::BeginDisabled(revokeInviteID <= 0);
+    if (ImGui::Button("Revoke invitation")) {
+        commandHandler.handle(BoardAccessCommand{OpCode::REVOKE_INVITE,
+            {{"boardID", board.boardID}, {"inviteID", revokeInviteID}}});
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Separator();
+    ImGui::InputText("Member account", memberInput.data(), memberInput.size());
+    ImGui::Combo("Access", &memberRole, "Remove\0Viewer\0Editor\0\0");
+    ImGui::BeginDisabled(memberInput[0] == '\0');
+    if (ImGui::Button("Update member")) {
+        constexpr const char* roles[] = {"none", "viewer", "editor"};
+        commandHandler.handle(BoardAccessCommand{OpCode::SET_BOARD_MEMBER,
+            {{"boardID", board.boardID}, {"name", memberInput.data()}, {"role", roles[memberRole]}}});
+    }
+    ImGui::EndDisabled();
+    if (!serverErrorMessage.empty()) ImGui::TextWrapped("%s", serverErrorMessage.c_str());
+    if (ImGui::Button("Close")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 // Replaces the boards shown by the board selection screen
@@ -442,7 +610,7 @@ void ClientRenderer::confirmChange(uint8_t opcode, const BoardState& board) {
 }
 
 // Draws the server boards and lets the client request one
-void ClientRenderer::drawBoardSelectionScreen(BoardCommandHandler& commandHandler, Settings& settings) {
+void ClientRenderer::drawBoardSelectionScreen(BoardCommandHandler& commandHandler, Settings& settings, bool authenticated) {
     const double currentTime = ImGui::GetTime();
     if (nextBoardListRefreshTime == 0.0) {
         nextBoardListRefreshTime = currentTime + kBoardListRefreshSeconds;
@@ -483,6 +651,15 @@ void ClientRenderer::drawBoardSelectionScreen(BoardCommandHandler& commandHandle
     ImGui::SameLine();
     if (ImGui::Button("Create Board")) {
         commandHandler.handle(CreateBoardCommand{});
+    }
+    if (authenticated) {
+        ImGui::SetNextItemWidth(300.0f);
+        ImGui::InputTextWithHint("##invite", "Board invite code", inviteInput.data(), inviteInput.size());
+        ImGui::SameLine();
+        if (ImGui::Button("Redeem invite") && inviteInput[0] != '\0') {
+            commandHandler.handle(BoardAccessCommand{OpCode::REDEEM_INVITE, {{"code", inviteInput.data()}}});
+            inviteInput.fill(0);
+        }
     }
 
     if (!clientNameInputInitialized) {
@@ -588,11 +765,13 @@ void ClientRenderer::drawBoardSelectionScreen(BoardCommandHandler& commandHandle
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colorToImVec4(ThemeUtils::shift(boardInfo.theme.connectorColor, 15, 15, 15)));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, colorToImVec4(ThemeUtils::shift(boardInfo.theme.connectorColor, -15, -15, -15)));
             ImGui::PushStyleColor(ImGuiCol_Text, colorToImVec4(deleteButtonTextColor));
+            ImGui::BeginDisabled(boardInfo.role != BoardRole::Owner);
             if (ImGui::Button("Delete Board", ImVec2(-1.0f, 0.0f))) {
                 pendingDeleteBoardID = boardInfo.boardID;
                 pendingDeleteBoardName = boardName;
                 openDeleteBoardPopup = true;
             }
+            ImGui::EndDisabled();
             ImGui::PopStyleColor(4);
             ImGui::EndChild();
             ImGui::PopStyleColor(3);

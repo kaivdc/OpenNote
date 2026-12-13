@@ -13,7 +13,9 @@
 #include "BoardUIState.h"
 #include "ClientImageCache.h"
 #include "imgui.h"
+#include <array>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct Camera {
@@ -46,6 +48,7 @@ private:
     };
 
     GLFWwindow* window = nullptr;
+    std::string imguiSettingsPath;
     Camera camera;
     uint32_t draggedCardID = 0;
     uint32_t resizingCardID = 0;
@@ -94,10 +97,37 @@ private:
     bool clientNameInputInitialized = false;
     std::vector<ContextMenuTarget> reportedSelection;
     std::vector<RemoteSelection> remoteSelections;
+    std::array<char, 65> inviteInput{};
+    std::array<char, 33> memberInput{};
+    std::string inviteCode;
+    int64_t inviteID = 0;
+    int64_t revokeInviteID = 0;
+    uint32_t inviteBoard = 0;
+    int inviteRole = 0;
+    int memberRole = 0;
 
 public:
+    enum class ConnectionAction { None, Connect, Cancel };
+    struct ConnectionForm {
+        std::array<char, 254> host{};
+        std::array<char, 8> port{'5', '4', '3', '2'};
+        std::string message;
+        bool connecting = false;
+        bool tls = false;
+        std::array<char, 33> username{};
+        std::array<char, 1025> password{};
+    };
+
     GLFWwindow* initialize(int width, int height, const char* title);
-    void updateAndRender(BoardState& board, BoardCommandHandler& commandHandler);
+    ConnectionAction renderConnection(ConnectionForm& form, const Settings& settings, bool hasDrafts);
+    bool updateAndRender(BoardState& board, BoardCommandHandler& commandHandler, const ServerEndpoint& endpoint);
+    void resetSession();
+    void showInvite(uint32_t board, int64_t id, std::string code);
+    void confirmInviteRevoked(uint32_t board, int64_t id);
+    BoardInspector::TextDrafts releaseDrafts(const BoardState& board) { return inspector.releaseDrafts(board); }
+    void restoreDrafts(const BoardState& board, BoardInspector::TextDrafts drafts) {
+        inspector.restoreDrafts(board, std::move(drafts));
+    }
     // Replaces the boards shown by the board selection screen
     void setAvailableBoards(const BoardList& boardList);
     // Shows or hides the board selection screen
@@ -126,11 +156,14 @@ public:
     bool shouldClose() const { return window && glfwWindowShouldClose(window); }
 
 private:
+    void beginFrame();
+    void endFrame();
     void handleInput(const BoardState& board, BoardCommandHandler& commandHandler, ImVec2 boardCenter, bool hovered);
     // Draws the context menu for the current target and handles board saving
     void handleContextMenu(const BoardState& board, BoardCommandHandler& commandHandler, const ContextMenuTarget& context);
     // Draws the server boards and lets the client request one
-    void drawBoardSelectionScreen(BoardCommandHandler& commandHandler, Settings& settings);
+    void drawBoardSelectionScreen(BoardCommandHandler& commandHandler, Settings& settings, bool authenticated);
+    void drawBoardAccess(const BoardState& board, BoardCommandHandler& commandHandler);
     // Draws and saves settings in a sidebar on the right side of the screen
     void drawSettingsSidebar(Settings& settings);
     void drawImageTexture(ImDrawList* drawList, GLuint texture, ImVec2 min, ImVec2 max) const;

@@ -2,6 +2,7 @@
 #define LOCAL_BOARD_COMMAND_HANDLER_H
 
 #include "BoardCommands.h"
+#include "PacketTransport.h"
 
 #include <condition_variable>
 #include <mutex>
@@ -10,7 +11,7 @@
 
 class LocalBoardCommandHandler final : public BoardCommandHandler {
 public:
-    explicit LocalBoardCommandHandler(int socket);
+    explicit LocalBoardCommandHandler(PacketTransport& transport);
     ~LocalBoardCommandHandler();
     void handle(const BoardCommand& command) override;
     void setBoardReady(bool ready);
@@ -19,7 +20,9 @@ public:
     bool sendHeartbeat();
     bool sendDisconnect();
     bool takeSaveAsSendFailure();
-    void stopSending();
+    void finishSending();
+    void stopSending(bool discardPending = false);
+    void reportUnknownOpcode(std::uint8_t opcode);
 
 private:
     struct OutgoingPacket {
@@ -28,7 +31,7 @@ private:
         bool isSaveAsRequest;
     };
 
-    int socket;
+    PacketTransport& transport;
     bool boardReady = true;
     bool boardRequestPending = false;
     std::mutex outgoingQueueMutex;
@@ -62,6 +65,7 @@ private:
     void apply(const RefreshBoardListCommand& command);
     void apply(const CreateBoardCommand& command);
     void apply(const DeleteBoardCommand& command);
+    void apply(const BoardAccessCommand& command);
 };
 
 #endif

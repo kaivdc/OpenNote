@@ -202,6 +202,32 @@ void BoardInspector::markTextConflict(uint32_t cardID, const std::string& server
     edit.widgetRevision++;
 }
 
+BoardInspector::TextDrafts BoardInspector::releaseDrafts(const BoardState& board) {
+    TextDrafts drafts;
+    for (auto& [id, edit] : textEdits) {
+        const auto card = board.cards.find(id);
+        if ((edit.pending || edit.awaitingServerUpdate || edit.conflict) &&
+            card != board.cards.end() && edit.text != card->second.text) {
+            drafts.emplace(id, TextDraft{std::move(edit.text), edit.baseRevision});
+        }
+    }
+    textEdits.clear();
+    textEditCardID = 0;
+    return drafts;
+}
+
+void BoardInspector::restoreDrafts(const BoardState& board, TextDrafts drafts) {
+    for (auto& [id, draft] : drafts) {
+        const auto card = board.cards.find(id);
+        if (card == board.cards.end() || card->second.text == draft.text) continue;
+        TextEditState& edit = textEdits[id];
+        edit.text = std::move(draft.text);
+        edit.baseRevision = draft.baseRevision;
+        edit.initialized = true;
+        markTextConflict(id, card->second.text, card->second.textRevision);
+    }
+}
+
 // Title shown on the sidebar window for a given object type.
 const char* BoardInspector::getSelectionTitle(MenuContextType type) const {
     switch (type) {
@@ -280,7 +306,9 @@ void BoardInspector::drawCardOptions(const BoardState& board, const ClientImageC
         edit.changedAt = ImGui::GetTime();
     }
     if (edit.conflict) {
-        ImGui::TextWrapped("This card changed while you were editing. Your draft is saved.");
+        ImGui::TextWrapped("%s", edit.baseRevision == edit.conflictRevision
+            ? "Unsaved text recovered from this board."
+            : "The server has a newer version. Your draft is in the editor.");
         ImGui::TextWrapped("Latest server text: %s", edit.conflictText.c_str());
         if (ImGui::Button("Use latest text")) {
             edit.text = edit.conflictText;

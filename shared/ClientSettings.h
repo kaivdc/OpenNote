@@ -1,5 +1,6 @@
 #pragma once
 #include "AtomicFile.h"
+#include "ServerEndpoint.h"
 #include <algorithm>
 #include <string>
 #include <fstream>
@@ -15,6 +16,7 @@ using json = nlohmann::json;
 struct Settings {
     std::string clientName = "User";
     std::array<uint8_t, 4> selectionColor = {255, 128, 64, 255};
+    std::vector<ServerEndpoint> recentServers;
 
     // Default Card Dimensions
     float defaultCardWidth = 250.0f;
@@ -28,6 +30,12 @@ struct Settings {
         return dir && *dir ? std::filesystem::path(dir) : std::filesystem::path{};
     }
 
+    void rememberServer(const ServerEndpoint& endpoint) {
+        std::erase(recentServers, endpoint);
+        recentServers.insert(recentServers.begin(), endpoint);
+        if (recentServers.size() > RecentServerLimit) recentServers.resize(RecentServerLimit);
+    }
+
     bool saveToFile(const std::filesystem::path& filepath = directory() / "settings.json") const {
         try {
             json j;
@@ -36,6 +44,11 @@ struct Settings {
             j["defaultConnectorThickness"] = defaultConnectorThickness;
             j["clientName"] = clientName;
             j["selectionColor"] = selectionColor;
+            j["recentServers"] = json::array();
+            for (const auto& endpoint : recentServers) {
+                j["recentServers"].push_back({{"host", endpoint.host}, {"port", endpoint.port}, {"tls", endpoint.tls}});
+            }
+
             if (filepath.has_parent_path()) std::filesystem::create_directories(filepath.parent_path());
             std::string error;
             if (writeAtomicFile(filepath, j.dump(4) + "\n", error)) return true;
@@ -72,10 +85,32 @@ struct Settings {
                 j["selectionColor"].size() == selectionColor.size()) {
                 selectionColor = j["selectionColor"].get<std::array<uint8_t, 4>>();
             }
+            recentServers.clear();
+            if (j.contains("recentServers") && j["recentServers"].is_array()) {
+                for (const auto& item : j["recentServers"]) {
+                    if (recentServers.size() == RecentServerLimit) break;
+                    if (!item.is_object() || !item.contains("host") || !item["host"].is_string() ||
+                        !item.contains("port") || !item["port"].is_number_unsigned()) {
+                        continue;
+                    }
+                    const auto port = item["port"].get<std::uint64_t>();
+                    const auto host = item["host"].get<std::string>();
+                    if (!validServerHost(host) || port == 0 || port > 65535) continue;
+                    const bool tls = item.contains("tls") && item["tls"].is_boolean() && item["tls"].get<bool>();
+                    const ServerEndpoint endpoint{host, static_cast<std::uint16_t>(port), tls};
+                    if (std::find(recentServers.begin(), recentServers.end(), endpoint) == recentServers.end()) {
+                        recentServers.push_back(endpoint);
+                    }
+                }
+            }
+
             return true;
         } catch (const std::exception& e) {
             std::cerr << "[ERROR] : Failed to parse settings.json: " << e.what() << ". Using defaults.\n";
             return false;
         }
     }
+
+private:
+    static constexpr std::size_t RecentServerLimit = 8;
 };

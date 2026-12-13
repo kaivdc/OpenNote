@@ -42,7 +42,7 @@ SHARED_OBJS = shared/CardImage.o shared/PacketTransport.o
 SERVER_OBJS = server/OpenNoteServer.o server/ServerBoardCommandProcessor.o server/BoardDatabase.o \
               server/ServerLogging.o server/ServerConfig.o server/ServerBackup.o server/AdminServer.o \
               server/AccessStore.o server/ServerAccess.o
-CLIENT_OBJS = client/OpenNoteClient.o client/ClientRenderer.o client/BoardInspector.o client/ClientImageCache.o \
+CLIENT_OBJS = client/OpenNoteClient.o client/ClientConnection.o client/ClientRenderer.o client/BoardInspector.o client/ClientImageCache.o \
               client/LocalBoardCommandHandler.o client/PacketCreation.o
 
 all: OpenNoteServer OpenNoteClient
@@ -62,7 +62,7 @@ OpenNoteClient: $(CLIENT_OBJS) $(IMGUI_OBJS) $(SHARED_OBJS)
 
 $(CLIENT_OBJS): shared/BoardStructs.h shared/ClientSettings.h client/BoardCommands.h client/BoardUIState.h \
                 client/BoardInspector.h client/ClientImageCache.h client/ClientRenderer.h client/ColorPicker.h \
-                client/LocalBoardCommandHandler.h client/PacketCreation.h
+                client/LocalBoardCommandHandler.h client/PacketCreation.h client/ClientConnection.h
 $(SERVER_OBJS): shared/BoardStructs.h shared/ClientSettings.h server/ServerBoardCommandProcessor.h \
                 server/BoardDatabase.h server/ServerLogging.h server/ServerConfig.h server/ServerBackup.h
 $(CLIENT_OBJS) $(SERVER_OBJS): shared/AtomicFile.h shared/ServerEndpoint.h shared/CardImage.h
