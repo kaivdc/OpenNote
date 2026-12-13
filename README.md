@@ -19,11 +19,15 @@ Derek Colie
 - Change the client's display name and selection highlight color in board settings
 - Share board changes with clients connected to the same board (P3)
 - Save board data in a SQLite database
+- Run a local server dashboard and advertise a server through opt-in LAN discovery
+- Share boards over TLS with accounts, invitations, and viewer, editor, and owner roles
+- Open an existing board and collaborate on card text from a browser
 
 ## Repository layout
 -  `client/` contains the desktop client, rendering, local command handling, and packet creation code.
 -  `server/` contains the server, board command handling, database, and logging code.
 -  `shared/` contains board and settings types used by both applications.
+-  `web/` contains the optional HTTPS browser client and gateway.
 -  `imgui/`, `third_party/`, and `resources/` contain GUI, image-decoding, and icon resources.
 - The Makefile, run and dependency scripts, and this README stay in the project root.
 
@@ -60,15 +64,29 @@ Start the server in one terminal with <port>:
 ```sh
 ./OpenNoteServer <port> [listen_address]
 ```
-Start the client in another terminal, connecting to <ip> via <port>:
+Launch the client to enter a hostname or IP address and port. The Connect screen remembers successful endpoints and lets you retry or switch servers.
+
 ```sh
-./OpenNoteClient <ip> <port>
+./OpenNoteClient
 ```
-The server listens only on the local computer (`127.0.0.1`) by default. To let other computers connect, provide a trusted network address, such as `0.0.0.0` to listen on every network interface:
+
+Pass a host and optional port to connect automatically. The default port is 5432.
+
 ```sh
-./OpenNoteServer 5432 0.0.0.0
+./OpenNoteClient localhost 5432
 ```
-OpenNote does not use authentication or encrypted connections. Only expose the server to a network you trust. Clients on another computer must use the server computer's reachable address and the selected port.
+
+The server defaults to the loopback address `127.0.0.1`. For a trusted LAN, explicitly enable LAN mode and supply a bind address. Use the server's reachable LAN address or hostname in the client. Board sessions use plaintext TCP with anonymous access, so restrict the listener to a trusted network.
+
+```sh
+./OpenNoteServer --trusted-lan 5432 0.0.0.0
+```
+
+For authenticated access, configure a TLS listener and provision accounts on the server. On the Connect screen, select **Secure connection** and enter your account and password. The packaged guide covers TLS, local discovery, and browser links. [Set up secure access](packaging/linux/README.md#authenticated-board-access)
+
+## Linux package and server configuration
+
+Run `make package-linux` from a Linux or Ubuntu/WSL build environment. It bundles both binaries, client assets, the optional browser gateway, a systemd unit, and third-party notices in `build/opennote-linux-<arch>.tar.gz`. The native package targets the build distribution and architecture with the corresponding system libraries. A desktop install needs a graphical display such as WSLg. [Linux packaging and configuration](packaging/linux/README.md)
 
 ## Using OpenNote
 1. Start the server and open one or more clients.
@@ -78,7 +96,8 @@ OpenNote does not use authentication or encrypted connections. Only expose the s
 5. Close a client normally to disconnect. Boards are saved when changes are accepted, when the last client leaves a board, and during server shutdown.
 
 ## Client/server protocol
-The client and server communicate over TCP. Each packet has a 5-byte header followed by a JSON payload:
+The client and server communicate over TCP, with TLS in authenticated mode. A packet consists of a 5-byte header followed by a JSON payload.
+
 | Header part | Size | Meaning |
 | --- | ---: | --- |
 | Opcode | 1 byte | Message type |
@@ -113,12 +132,18 @@ Every board snapshot includes a board ID and revision. Accepted board updates in
 | `0x18` | `CREATE_BOARD` | Create and join a board |
 | `0x19` | `DELETE_BOARD` | Delete a saved board with no connected clients |
 | `0x20` | `OBJECT_SELECTION` | Share a client's selected object and highlight color |
+| `0x30` | `HELLO` | Negotiate access protocol version 1 after TLS |
+| `0x31` | `LOGIN` | Authenticate with an account password or resume token |
+| `0x32` | `ISSUE_INVITE` | Issue a single-use board invitation |
+| `0x33` | `REDEEM_INVITE` | Redeem an invitation from a signed-in session |
+| `0x34` | `REVOKE_INVITE` | Revoke an outstanding board invitation |
+| `0x35` | `SET_BOARD_MEMBER` | Change or remove a board membership |
 | `0xFF` | `ERROR` | Return an error code and message |
 Examples of JSON payloads:
 ```json
 {"x":100,"y":120,"text":"Example card"}
 ```
-This is a `CREATE_CARD` request. The server returns the created card with its assigned `cardID` and full state. Card positions are measured from the card center. The `mediaURL` field accepts an encoded image data URL or an empty string to clear an attachment.
+This is a `CREATE_CARD` request. The server returns the created card with its assigned `cardID` and full state. Card positions `x` and `y` are the card center coordinates. The `mediaURL` field accepts an encoded image data URL or an empty string to clear an attachment.
 ```json
 {"boardID":1}
 ```
@@ -137,16 +162,15 @@ This is an `OBJECT_SELECTION` request. Set `selected` to `false` when the client
 This is an `ERROR` payload. The opcode is `0xFF`. error codes and messages explain why a request failed.
 
 ## Data and logs
-- The server creates or opens `opennote.db` in its working directory. This SQLite database stores saved boards, cards, connectors, themes, names, and dates.
-- The server appends timestamped messages to `opennote.log` in its working directory and also writes them to the console.
+- Without a configuration file, the server creates or opens `opennote.db` and appends timestamped logs to `opennote.log` in its working directory. The SQLite database stores saved boards, cards, connectors, themes, names, and dates.
+- Use `--config FILE` to choose the listener, share address, database location, status file, and log path. Set `log_path` to `null` to use console output. The packaged service uses a persistent state directory and the service journal. [Configuration and recovery](packaging/linux/README.md)
 - The log records server startup and listening port, client connections and disconnections, requests, outcomes, and errors. It should not be used to record passwords or other secrets.
-- Run the server from the project directory if you want the database and log to stay there.
 
 ## Testing
 
 Build with `make`, then start the server and client using the commands above. Test board selection and saving, card and connector operations, image file attachments, and restoring a board after a server restart. Most test cases can be easily conducted through the use of the context menu (right click on background, card, or connector), or keyboard shortcuts.
 
-Run the protocol test script after building with `python3 tests/protocol_runner.py`. It starts the server with a fresh database in a separate temporary folder. It saves test results, server console output, and the timestamped server log in that folder. Test results are produced by the script and are separate from server output. Use `--server`, `--port`, or `--output-dir` to set the server program, port, or output folder. IMPORTANT NOTE: This test script was written with the support of an AI chatbot ChatGPT unfortunately (Due to time crunch, my hand was forced). This test script was not fully generated, and the chatbot only served a supplemental role.
+Run the protocol test script after building with `python3 tests/protocol_runner.py`. It starts the server with a fresh database in a separate temporary folder. It saves test results, server console output, and the timestamped server log in that folder. Test results are produced by the script and are separate from server output. Use `--server`, `--port`, or `--output-dir` to set the server program, port, or output folder.
 
 ### Context Menu Options
 | Where you right-click | Option | What it does |
@@ -170,14 +194,13 @@ Run the protocol test script after building with `python3 tests/protocol_runner.
 
 ## Current limitations
 
-- The current client is a desktop GUI and needs a working GLFW/OpenGL display.
-- Application does not function on windows.
-- Authentication packets were removed due to complexity/times sake for P2.
-- Embedded card images are limited to 6 MiB and 64 × 1024 × 1024 pixels. Old URL and path attachments show an unavailable placeholder.
+- The desktop client needs a working GLFW/OpenGL display. Use WSL on Windows.
+- The optional browser client supports opening boards and editing text on existing cards.
+- Shared images are embedded when a user drops a file onto a card. Files are limited to 6 MiB and 64 × 1024 × 1024 pixels and count toward the board snapshot limit. Saved URL or path attachments display a placeholder until replaced with a local file.
 - Each card supports up to 4096 bytes of text.
 - A complete board snapshot and each packet can be up to 10 MiB. A change that would make a board exceed the snapshot limit is rejected.
 - The server accepts up to 16 client connections at a time.
-- The server listens on `127.0.0.1` by default. External access requires an explicit listen address. Authentication and encrypted connections are not available, so use a trusted network.
+- The server listens on `127.0.0.1` by default. For network access, configure an explicit listen address and choose authenticated TLS or the trusted-LAN mode.
 
 ## Third-party Dependencies
 
