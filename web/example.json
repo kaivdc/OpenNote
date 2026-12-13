@@ -1,0 +1,13 @@
+{
+  "origin": "https://localhost:8443",
+  "listen_address": "127.0.0.1",
+  "port": 8443,
+  "certificate": "web-cert.pem",
+  "private_key": "web-key.pem",
+  "backend": {
+    "host": "127.0.0.1",
+    "port": 5432,
+    "server_name": "localhost",
+    "ca_file": "notes-ca.pem"
+  }
+}

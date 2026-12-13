@@ -1,6 +1,6 @@
 # OpenNote Linux package
 
-From the source checkout, run `make package-linux`. Extract `build/opennote-linux-<arch>.tar.gz` into a location where you keep applications. The archive contains a prebuilt server, a desktop client and its assets, an example configuration, a systemd unit, and third-party notices.
+From the source checkout, run `make package-linux`. Extract `build/opennote-linux-<arch>.tar.gz` into a location where you keep applications. The archive contains a prebuilt server, a desktop client and its assets, an optional browser gateway, example configurations, a systemd unit, and third-party notices.
 
 Build the archive on the Linux distribution and architecture you intend to support. The client uses the system GLFW and OpenGL libraries and needs an X11 or WSLg display. Both binaries use the system OpenSSL libraries, and the server uses SQLite. Use `ldd` on the binaries to check that the host provides their runtime dependencies.
 
@@ -81,6 +81,19 @@ In the desktop Connect screen, select **Secure connection** and enter the host, 
 
 Board owners can issue and revoke single-use viewer or editor invites under **Board access**, and can change or remove members by account name. Share the server address and invitation code with an account the host has created. The recipient signs in and redeems the code from the board picker.
 
+### Browser access
+
+Install `python3-aiohttp` on the gateway host. Copy the bundled example and set the HTTPS origin, PEM paths, and native backend address. Use the hostname expected by the backend certificate as `backend.server_name`. Set `backend.ca_file` for a private backend CA. The browser must also trust the gateway certificate. To handle browser clients on another device, set an address they can reach and set `origin` to the exact external HTTPS origin including any nondefault port. Keep the dashboard on its separate loopback listener. [Gateway example](../../web/example.json)
+
+```sh
+sudo apt install python3-aiohttp
+cp web/example.json gateway.json
+# Edit gateway.json before starting it.
+python3 web/gateway.py --config gateway.json
+```
+
+Open the configured HTTPS origin, sign in, and choose a board or redeem an invite. To open a board directly, share its `/board/<id>` link. You can append `#invite=<code>` for a signed-in recipient to redeem on opening. The browser shows existing cards and supported attachments, supports live card text edits for owners and editors, and retains unsent text while the page stays open. Use the desktop client to create boards and cards, arrange the canvas, or manage board access.
+
 ## Install as an unprivileged service
 
 On a Linux host running systemd, create a dedicated `opennote` user and group. Put the extracted application under `/opt/opennote`, copy the example configuration to `/etc/opennote/server.json`, and install `opennote.service` in `/etc/systemd/system`. Give the service user access to the configuration and keep the application files owned by the operator or package manager. The unit creates its persistent state directory at `/var/lib/opennote`.
@@ -103,4 +116,4 @@ Test restore by creating a separate instance with its own unused port and fresh 
 
 ## Local release checks
 
-From the source checkout, run `python3 tests/protocol_runner.py` for the protocol suite and `python3 tests/release_smoke.py --server PATH_TO_OPENNOTESERVER` against the packaged server. Run `python3 tests/access_smoke.py` for TLS, board roles, migrations, and the local status API. Run `make build/discovery-smoke` and `build/discovery-smoke` for the DNS-SD record fixture.
+From the source checkout, run `python3 tests/protocol_runner.py` for the protocol suite and `python3 tests/release_smoke.py --server PATH_TO_OPENNOTESERVER` against the packaged server. Run `python3 tests/access_smoke.py` for TLS, board roles, migrations, and the local status API. Run `python3 tests/browser_smoke.py` with `python3-aiohttp` installed to exercise browser sessions and collaboration. Run `make build/discovery-smoke` and `build/discovery-smoke` for the DNS-SD record fixture.

@@ -29,10 +29,11 @@ jobs:
           mkdir -p build/unpacked
           tar -xf build/opennote-linux-"$(uname -m)".tar.gz -C build/unpacked
           python3 tests/release_smoke.py --server build/unpacked/opennote/OpenNoteServer --output-dir build/release-evidence
-      - name: Verify packaged TLS and local dashboard
+      - name: Verify packaged TLS, admin dashboard, and browser gateway
         run: |
-          sudo apt-get install -y openssl
+          sudo apt-get install -y openssl python3-aiohttp
           python3 tests/access_smoke.py --server build/unpacked/opennote/OpenNoteServer --output-dir build/access-evidence
+          python3 tests/browser_smoke.py --server build/unpacked/opennote/OpenNoteServer --gateway build/unpacked/opennote/web/gateway.py --output-dir build/browser-evidence
       - name: Store protocol logs
         if: failure()
         uses: actions/upload-artifact@v7
@@ -43,4 +44,5 @@ jobs:
             build/test-evidence/protocol-results.json
             build/release-evidence/*.log
             build/access-evidence/**/*.log
+            build/browser-evidence/**/*.log
           if-no-files-found: ignore
