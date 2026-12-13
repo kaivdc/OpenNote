@@ -54,6 +54,8 @@ cmake --build build/windows
 
 The build produces `OpenNoteServer.exe` and `OpenNoteClient.exe` in `build/windows`. Run the server from a terminal and enter its host and port in the desktop client. The client needs an OpenGL 3.3 driver. On Windows, enter endpoints manually.
 
+To create the portable Windows download, run `bash packaging/windows/package.sh build/windows` from the same shell. Extract `opennote-windows-x64.zip` into a folder, then run `Start-OpenNote-Server.cmd` and open `OpenNoteClient.exe`. The archive includes the application DLLs, so the extracted app runs on Windows x64 without MSYS2. [Windows releases](https://github.com/kaivdc/OpenNote/releases)
+
 ## Build
 From the project directory, run:
 ```sh
