@@ -1,5 +1,9 @@
 #include "ClientConnection.h"
 #include "ClientRenderer.h"
+#ifdef _WIN32
+#include "WindowsArguments.h"
+#include <shellapi.h>
+#endif
 
 #include <chrono>
 #include <csignal>
@@ -271,7 +275,7 @@ void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHan
                     ContextMenuTarget{selectionType, objectID}, selected, clientName, selectionColor);
                 break;
             }
-            case static_cast<uint8_t>(OpCode::ERROR): {
+            case static_cast<uint8_t>(OpCode::ERROR_RESPONSE): {
                 json payload = json::parse(packet.payload);
                 const string errorMessage = payload.value("errorMsg", string("Unknown server error."));
                 const string requestType = payload.value("requestType", string{});
@@ -498,11 +502,15 @@ void applyReceivedPacket(BoardState& board, LocalBoardCommandHandler& commandHan
     }
 }
 
-int main(int argc, char* argv[]) {
+int runClient(int argc, char* argv[]) {
     const auto usage = [&] { std::cout << "Usage: " << argv[0] << " [--tls] [--ca FILE] [HOST [PORT]]\n"; };
     bool useTls = false;
     std::string caFile;
+#ifdef _WIN32
+    if (const auto* configured = _wgetenv(L"OPENNOTE_CA_FILE")) caFile = pathToUtf8(configured);
+#else
     if (const char* configured = std::getenv("OPENNOTE_CA_FILE")) caFile = configured;
+#endif
     std::vector<const char*> arguments;
     for (int i = 1; i < argc; ++i) {
         const std::string_view option(argv[i]);
@@ -523,7 +531,10 @@ int main(int argc, char* argv[]) {
         usage();
         return 1;
     }
+#ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
+#endif
+    SocketRuntime network;
 
     using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
@@ -684,3 +695,25 @@ int main(int argc, char* argv[]) {
     renderer.shutdown();
     return 0;
 }
+
+#ifdef _WIN32
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    try {
+        int argc = 0;
+        LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (!args) throw std::runtime_error("Could not read application arguments.");
+        const std::unique_ptr<LPWSTR, decltype(&LocalFree)> owned(args, LocalFree);
+        const int result = runWithUtf8Arguments(argc, args, runClient);
+        if (result != 0) {
+            MessageBoxW(nullptr, L"OpenNote could not start. Check the launch arguments and OpenGL driver.",
+                        L"OpenNote", MB_OK | MB_ICONERROR);
+        }
+        return result;
+    } catch (const std::exception&) {
+        MessageBoxW(nullptr, L"OpenNote could not start.", L"OpenNote", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+}
+#else
+int main(int argc, char* argv[]) { return runClient(argc, argv); }
+#endif

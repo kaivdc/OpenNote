@@ -32,7 +32,7 @@ Derek Colie
 - The Makefile, run and dependency scripts, and this README stay in the project root.
 
 ## Requirements
-The current build uses C++20, GNU Make, and a C++ compiler. The following instructions are for Ubuntu or WSL with a graphical display such as WSLg.
+The Linux build uses C++20, GNU Make, and a C++ compiler. The following Linux instructions also work in WSL with a graphical display such as WSLg.
 
 On Ubuntu or WSL, run this from the project directory to install the build tools and system libraries:
 ```sh
@@ -40,7 +40,19 @@ On Ubuntu or WSL, run this from the project directory to install the build tools
 ```
 The project includes Dear ImGui source files under `imgui/` and `stb_image.h` under `third_party/`. The JSON library, GLFW, OpenGL, SQLite, and OpenSSL are system dependencies.
 
-The Makefile also has a macOS build path. That path requires a C++20 compiler, Make, GLFW, OpenSSL, SQLite, and nlohmann/json to be installed. Windows-native builds are not set up; use WSL for the current Linux build.
+The Makefile also has a macOS build path. That path requires a C++20 compiler, Make, GLFW, OpenSSL, SQLite, and nlohmann/json to be installed.
+
+## Build on Windows
+
+Use a checkout on the Windows filesystem and run these commands in an MSYS2 UCRT64 shell.
+
+```sh
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,glfw,nlohmann-json,sqlite3,openssl}
+cmake -S . -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(cygpath -m /ucrt64)"
+cmake --build build/windows
+```
+
+The build produces `OpenNoteServer.exe` and `OpenNoteClient.exe` in `build/windows`. Run the server from a terminal and enter its host and port in the desktop client. The client needs an OpenGL 3.3 driver. On Windows, enter endpoints manually.
 
 ## Build
 From the project directory, run:
@@ -194,7 +206,7 @@ Run the protocol test script after building with `python3 tests/protocol_runner.
 
 ## Current limitations
 
-- The desktop client needs a working GLFW/OpenGL display. Use WSL on Windows.
+- The desktop client needs a working GLFW/OpenGL display.
 - The optional browser client supports opening boards and editing text on existing cards.
 - Shared images are embedded when a user drops a file onto a card. Files are limited to 6 MiB and 64 × 1024 × 1024 pixels and count toward the board snapshot limit. Saved URL or path attachments display a placeholder until replaced with a local file.
 - Each card supports up to 4096 bytes of text.

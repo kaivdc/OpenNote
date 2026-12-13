@@ -1,6 +1,7 @@
 #include "ServerBackup.h"
 
 #include "AtomicFile.h"
+#include "PlatformPaths.h"
 #include "ServerLogging.h"
 
 #include <array>
@@ -21,7 +22,7 @@ using Database = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
 
 Database openDatabase(const fs::path& path, int flags) {
     sqlite3* handle = nullptr;
-    const int result = sqlite3_open_v2(path.c_str(), &handle, flags, nullptr);
+    const int result = sqlite3_open_v2(pathToUtf8(path).c_str(), &handle, flags, nullptr);
     Database database(handle, sqlite3_close);
     if (result != SQLITE_OK) throw std::runtime_error(handle ? sqlite3_errmsg(handle) : "Could not open SQLite.");
     return database;
@@ -59,6 +60,14 @@ void copyDatabase(const fs::path& source, const fs::path& temporary) {
 
 void createBackup(const fs::path& source, const fs::path& destination) {
     if (fs::exists(destination)) throw std::runtime_error("Backup destination already exists.");
+#ifdef _WIN32
+    fs::path temporary;
+    HANDLE file = openTemporaryFileNear(destination, temporary);
+    if (file == INVALID_HANDLE_VALUE) {
+        throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
+    }
+    CloseHandle(file);
+#else
     const auto pattern = destination.string() + ".XXXXXX";
     std::vector<char> name(pattern.begin(), pattern.end());
     name.push_back('\0');
@@ -67,10 +76,17 @@ void createBackup(const fs::path& source, const fs::path& destination) {
     close(fd);
 
     const fs::path temporary(name.data());
+#endif
     try {
         copyDatabase(source, temporary);
+#ifdef _WIN32
+        if (!MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            throw std::system_error(static_cast<int>(GetLastError()), std::system_category());
+        }
+#else
         // A hard link publishes the complete snapshot and fails if the destination already exists.
         fs::create_hard_link(temporary, destination);
+#endif
     } catch (...) {
         std::error_code cleanup;
         fs::remove(temporary, cleanup);
@@ -83,7 +99,11 @@ void createBackup(const fs::path& source, const fs::path& destination) {
 std::string utcTimestamp() {
     std::time_t now = std::time(nullptr);
     std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &now);
+#else
     gmtime_r(&now, &utc);
+#endif
     char text[32];
     std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc);
     return text;
@@ -102,7 +122,7 @@ bool runServerBackup(const ServerConfig& config, const fs::path& destination) {
         }
         createBackup(config.databasePath, destination);
         success = true;
-        logServerMessage("INFO", "Backup saved to " + destination.string());
+        logServerMessage("INFO", "Backup saved to " + pathToUtf8(destination));
     } catch (const std::exception& error) {
         logServerMessage("ERROR", std::string("Backup failed: ") + error.what());
     }

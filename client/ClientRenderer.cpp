@@ -13,6 +13,9 @@
 #include "BoardInspector.h"
 #include "ColorPicker.h"
 #include "LocalBoardCommandHandler.h"
+#include "PlatformPaths.h"
+#include <fstream>
+#include <iterator>
 
 using namespace std;
 
@@ -96,15 +99,33 @@ GLFWwindow* ClientRenderer::initialize(int width, int height, const char* title)
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO(); (void)io;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    imguiSettingsPath = (Settings::directory() / "imgui.ini").string();
+    imguiSettingsPath = Settings::directory() / "imgui.ini";
+#ifdef _WIN32
+    io.IniFilename = nullptr;
+    std::ifstream layout(imguiSettingsPath, std::ios::binary);
+    if (layout) {
+        const std::string state((std::istreambuf_iterator<char>(layout)), {});
+        ImGui::LoadIniSettingsFromMemory(state.data(), state.size());
+    }
+#else
     io.IniFilename = imguiSettingsPath.c_str();
+#endif
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
 
     ImGui::StyleColorsDark();
 
-    imageCache.initializeUploadIcon("resources/icons/upload_icon.png");
+    std::filesystem::path resourceDirectory = "resources";
+#ifdef _WIN32
+    std::wstring executable(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (length > 0 && length < executable.size()) {
+        executable.resize(length);
+        resourceDirectory = std::filesystem::path(executable).parent_path() / "resources";
+    }
+#endif
+    imageCache.initializeUploadIcon(pathToUtf8(resourceDirectory / "icons" / "upload_icon.png"));
 
     return window;
 }
@@ -582,7 +603,7 @@ void ClientRenderer::previewChange(const BoardCommand& command) {
 
 // Updates local previews after a server packet changes the board
 void ClientRenderer::confirmChange(uint8_t opcode, const BoardState& board) {
-    if (opcode == static_cast<uint8_t>(OpCode::ERROR) ||
+    if (opcode == static_cast<uint8_t>(OpCode::ERROR_RESPONSE) ||
         opcode == static_cast<uint8_t>(OpCode::SYNC_BOARD)) {
         pendingChangePreviews.clear();
         return;
@@ -2089,6 +2110,14 @@ void ClientRenderer::drawCards(ImDrawList* draw_list, const BoardState& board, I
 void ClientRenderer::shutdown() {
     imageCache.shutdown();
 
+#ifdef _WIN32
+    std::size_t size = 0;
+    const char* state = ImGui::SaveIniSettingsToMemory(&size);
+    std::string error;
+    if (!writeAtomicFile(imguiSettingsPath, std::string_view(state, size), error)) {
+        std::cerr << "[WARN] Could not save the window layout: " << error << '\n';
+    }
+#endif
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();

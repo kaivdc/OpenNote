@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ServerEndpoint.h"
+#include "Socket.h"
 
 #include <functional>
 #include <nlohmann/json.hpp>
@@ -13,6 +14,6 @@ public:
     ~AdminServer() { stop(); }
 
 private:
-    int listener_ = -1;
+    Socket listener_;
     std::jthread worker_;
 };

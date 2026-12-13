@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import time
 
+from server_process import request_stop, start_server
+
 
 REPO = Path(__file__).resolve().parents[1]
 HEADER = struct.Struct("!BI")
@@ -85,8 +87,7 @@ def configuration(root, port):
 @contextmanager
 def run_server(binary, config, state, out_dir, label):
     with (out_dir / f"{label}.log").open("w") as log:
-        process = subprocess.Popen([binary, "--config", config], cwd=out_dir, stdout=log,
-                                   stderr=subprocess.STDOUT)
+        process = start_server([binary, "--config", config], cwd=out_dir, stdout=log, stderr=subprocess.STDOUT)
         try:
             ready = wait_status(state / "status.json",
                                 lambda status: status["pid"] == process.pid and status["state"] == "ready")
@@ -95,11 +96,10 @@ def run_server(binary, config, state, out_dir, label):
             assert ready["database_path"] == str(state / "opennote.db")
             yield
         finally:
-            if process.poll() is None:
-                process.terminate()
             try:
+                request_stop(process)
                 process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 process.kill()
                 process.wait()
                 raise

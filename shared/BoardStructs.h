@@ -24,7 +24,7 @@ constexpr std::size_t MAX_PACKET_PAYLOAD_BYTES = 10 * 1024 * 1024;
 enum class OpCode : uint8_t 
 {
 HEARTBEAT = 0x00,
-ERROR = 0xFF,
+ERROR_RESPONSE = 0xFF,
 MOVE_CARD = 0x02,
 EDIT_CARD_CONTENT = 0x03,
 CREATE_CARD = 0x04,

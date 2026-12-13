@@ -15,6 +15,7 @@
 #include "LanDiscovery.h"
 #include "imgui.h"
 #include <array>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -49,7 +50,7 @@ private:
     };
 
     GLFWwindow* window = nullptr;
-    std::string imguiSettingsPath;
+    std::filesystem::path imguiSettingsPath;
     Camera camera;
     uint32_t draggedCardID = 0;
     uint32_t resizingCardID = 0;

@@ -4,7 +4,6 @@ from contextlib import closing
 import datetime
 import json
 import pathlib
-import signal
 import socket
 import sqlite3
 import struct
@@ -12,6 +11,8 @@ import subprocess
 import tempfile
 import threading
 import time
+
+from server_process import request_stop, start_server
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description='Run the OpenNote protocol tests.')
@@ -168,7 +169,7 @@ def drain(s):
 def start():
     global proc, con
     con = CON.open('a')
-    proc = subprocess.Popen([str(BIN), str(PORT)], cwd=R, stdout=con, stderr=subprocess.STDOUT)
+    proc = start_server([str(BIN), str(PORT)], cwd=R, stdout=con, stderr=subprocess.STDOUT)
     end = time.time() + 8
     while time.time() < end:
         if proc.poll() is not None:
@@ -185,10 +186,10 @@ def start():
 def stop():
     global proc, con
     if proc and proc.poll() is None:
-        proc.send_signal(signal.SIGTERM)
         try:
+            request_stop(proc)
             proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
+        except (OSError, subprocess.TimeoutExpired):
             proc.kill()
             proc.wait()
             raise

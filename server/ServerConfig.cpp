@@ -1,16 +1,23 @@
 #include "ServerConfig.h"
+#include "PlatformPaths.h"
+#include "Socket.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <fstream>
-#include <ifaddrs.h>
 #include <memory>
-#include <net/if.h>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <iphlpapi.h>
+#else
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 
 namespace {
 
@@ -35,14 +42,14 @@ std::uint16_t readPort(const json& object, const char* key, std::uint16_t fallba
 fs::path readPath(const json& object, const char* key, const fs::path& base, bool optional) {
     const auto& value = object.at(key);
     if (optional && value.is_null()) return {};
-    const fs::path path(value.get<std::string>());
+    const auto path = pathFromUtf8(value.get<std::string>());
     if (path.empty()) throw std::runtime_error(std::string(key) + " must be a file path.");
     return fs::weakly_canonical(base / path);
 }
 
 void applyConfig(ServerConfig& config, const fs::path& filePath) {
     std::ifstream file(filePath);
-    if (!file) throw std::runtime_error("Could not open server configuration " + filePath.string());
+    if (!file) throw std::runtime_error("Could not open server configuration " + pathToUtf8(filePath));
     const json data = json::parse(file);
     if (!data.is_object()) throw std::runtime_error("The server configuration must be a JSON object.");
 
@@ -108,6 +115,9 @@ void checkStatePaths(ServerConfig& config) {
     std::set<fs::path> unique;
     const auto overlaps = [](const fs::path& path, const fs::path& other) {
         std::error_code error;
+#ifdef _WIN32
+        if (CompareStringOrdinal(path.c_str(), -1, other.c_str(), -1, TRUE) == CSTR_EQUAL) return true;
+#endif
         return path == other || fs::equivalent(path, other, error);
     };
     for (const auto& path : config.statePaths()) {
@@ -134,28 +144,50 @@ bool isLoopbackAddress(const std::string& address) {
 
 std::vector<fs::path> ServerConfig::statePaths() const {
     return {databasePath, logPath, statusPath, instanceLockPath(), backupStatusPath(),
-            databasePath.string() + "-wal", databasePath.string() + "-shm",
-            databasePath.string() + "-journal"};
+            databaseSidecar("-wal"), databaseSidecar("-shm"), databaseSidecar("-journal")};
 }
 
 std::optional<ServerEndpoint> ServerConfig::shareEndpoint() const {
     if (advertisedEndpoint) return advertisedEndpoint;
     if (listener.host != "0.0.0.0") return listener;
 
+    const auto endpointFor = [&](const sockaddr* address) -> std::optional<ServerEndpoint> {
+        if (!address || address->sa_family != AF_INET) return std::nullopt;
+        const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(address);
+        const auto bits = ntohl(ipv4->sin_addr.s_addr);
+        if (bits == 0 || bits >> 24 == 127) return std::nullopt;
+        char host[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &ipv4->sin_addr, host, sizeof(host))) return std::nullopt;
+        return ServerEndpoint{host, listener.port, listener.tls};
+    };
+
+#ifdef _WIN32
+    ULONG capacity = 15 * 1024;
+    std::vector<unsigned char> buffer(capacity);
+    constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    PIP_ADAPTER_ADDRESSES interfaces = nullptr;
+    for (int attempts = 0; attempts < 3; ++attempts) {
+        interfaces = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+        const auto result = GetAdaptersAddresses(AF_INET, flags, nullptr, interfaces, &capacity);
+        if (result == NO_ERROR) break;
+        if (result != ERROR_BUFFER_OVERFLOW || attempts == 2) return std::nullopt;
+        buffer.resize(capacity);
+    }
+    for (const auto* adapter = interfaces; adapter; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (const auto* ip = adapter->FirstUnicastAddress; ip; ip = ip->Next) {
+            if (auto found = endpointFor(ip->Address.lpSockaddr)) return found;
+        }
+    }
+#else
     ifaddrs* interfaces = nullptr;
     if (getifaddrs(&interfaces) != 0) return std::nullopt;
     const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> owned(interfaces, freeifaddrs);
     for (const ifaddrs* current = interfaces; current; current = current->ifa_next) {
-        if (!(current->ifa_flags & IFF_UP) || (current->ifa_flags & IFF_LOOPBACK) ||
-            !current->ifa_addr || current->ifa_addr->sa_family != AF_INET) {
-            continue;
-        }
-        const auto* address = reinterpret_cast<const sockaddr_in*>(current->ifa_addr);
-        char host[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &address->sin_addr, host, sizeof(host)) && !isLoopbackAddress(host)) {
-            return ServerEndpoint{host, listener.port, listener.tls};
-        }
+        if (!(current->ifa_flags & IFF_UP) || (current->ifa_flags & IFF_LOOPBACK)) continue;
+        if (auto found = endpointFor(current->ifa_addr)) return found;
     }
+#endif
     return std::nullopt;
 }
 
@@ -185,7 +217,7 @@ ServerLaunch parseServerLaunch(int argc, char* argv[]) {
             }
             auto& path = argument == "--config" ? configPath : launch.backupDestination;
             if (!path.empty()) throw std::runtime_error(std::string(argument) + " can be specified once.");
-            path = argv[i];
+            path = pathFromUtf8(argv[i]);
         } else if (argument.starts_with('-')) {
             throw std::runtime_error("Unknown server option " + std::string(argument));
         } else {

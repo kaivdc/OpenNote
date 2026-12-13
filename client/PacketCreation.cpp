@@ -1,13 +1,14 @@
 #include "PacketCreation.h"
-#include <arpa/inet.h>
-#include "BoardStructs.h"
+
+#include <cstring>
+#include <mutex>
 
 using namespace std;
 
 mutex packetWriteMutex;
 
 // Creates heartbeat json payload
-void heartBeatPacket(int sock)
+void heartBeatPacket(SocketHandle sock)
 {
   json payload;
   const string jsonPayload = payload.dump();
@@ -15,7 +16,7 @@ void heartBeatPacket(int sock)
 }
 
 // Creates a card movement packet with its position and size
-void moveCardPacket(int sock, uint32_t cardID, float x, float y, float width, float height)
+void moveCardPacket(SocketHandle sock, uint32_t cardID, float x, float y, float width, float height)
 {
   json payload;
   payload["cardID"] = cardID;
@@ -28,7 +29,7 @@ void moveCardPacket(int sock, uint32_t cardID, float x, float y, float width, fl
 }
 
 // Creates a card movement packet with its position, size, and draw order
-void moveCardPacket(int sock, uint32_t cardID, float x, float y, uint32_t zIndex, float width, float height)
+void moveCardPacket(SocketHandle sock, uint32_t cardID, float x, float y, uint32_t zIndex, float width, float height)
 {
   json payload;
   payload["cardID"] = cardID;
@@ -42,7 +43,7 @@ void moveCardPacket(int sock, uint32_t cardID, float x, float y, uint32_t zIndex
 }
 
 // Creates a packet that changes a card's text
-void editTextPacket(int sock, uint32_t cardID, const string& text)
+void editTextPacket(SocketHandle sock, uint32_t cardID, const string& text)
 {
   json payload;
   payload["cardID"] = cardID;
@@ -52,7 +53,7 @@ void editTextPacket(int sock, uint32_t cardID, const string& text)
 }
 
 // Creates a card packet with its position, size, and text
-void createCardPacket(int sock, float x, float y, float width, float height, const string& text)
+void createCardPacket(SocketHandle sock, float x, float y, float width, float height, const string& text)
 {
   json payload;
   payload["x"] = x;
@@ -65,7 +66,7 @@ void createCardPacket(int sock, float x, float y, float width, float height, con
 }
 
 // Creates a card packet with its position, size, text, and image URL
-void createCardPacket(int sock, float x, float y, float width, float height, const string& text, const string& mediaURL)
+void createCardPacket(SocketHandle sock, float x, float y, float width, float height, const string& text, const string& mediaURL)
 {
   json payload;
   payload["x"] = x;
@@ -79,7 +80,7 @@ void createCardPacket(int sock, float x, float y, float width, float height, con
 }
 
 // Creates a disconnect packet
-void disconnectPacket(int sock)
+void disconnectPacket(SocketHandle sock)
 {
   json payload;
   const string jsonPayload = payload.dump();
@@ -87,7 +88,7 @@ void disconnectPacket(int sock)
 }
 
 // Creates a packet that deletes a card
-void deleteCardPacket(int sock, uint32_t cardID)
+void deleteCardPacket(SocketHandle sock, uint32_t cardID)
 {
   json payload;
   payload["cardID"] = cardID;
@@ -96,16 +97,11 @@ void deleteCardPacket(int sock, uint32_t cardID)
 }
 
 // Sends every byte in a buffer before returning
-bool sendAll(int sock, const char* buffer, size_t bytesToSend) {
+bool sendAll(SocketHandle sock, const char* buffer, size_t bytesToSend) {
     size_t bytesSent = 0;
     while (bytesSent < bytesToSend) {
-#ifdef MSG_NOSIGNAL
-        constexpr int flags = MSG_NOSIGNAL;
-#else
-        constexpr int flags = 0;
-#endif
-        const ssize_t result = send(sock, buffer + bytesSent, bytesToSend - bytesSent, flags);
-        if (result < 0 && errno == EINTR) {
+        const auto result = writeSocket(sock, buffer + bytesSent, bytesToSend - bytesSent);
+        if (result < 0 && socketInterrupted(socketError())) {
             continue;
         }
         if (result <= 0) {
@@ -117,7 +113,7 @@ bool sendAll(int sock, const char* buffer, size_t bytesToSend) {
 }
 
 // Sends one framed packet with its opcode and payload
-bool sendPacket(int sock, uint8_t msgType, const string& payloadStr) {
+bool sendPacket(SocketHandle sock, uint8_t msgType, const string& payloadStr) {
     if (payloadStr.size() > MAX_PACKET_PAYLOAD_BYTES) {
         return false;
     }
@@ -131,7 +127,7 @@ bool sendPacket(int sock, uint8_t msgType, const string& payloadStr) {
 }
 
 // Sends an error packet through the client connection
-void sendError(int sock, int errCode, const string& errorMsg) {
+void sendError(SocketHandle sock, int errCode, const string& errorMsg) {
     const string jsonPayload = json{{"errCode", errCode}, {"errorMsg", errorMsg}}.dump();
-    sendPacket(sock, static_cast<uint8_t>(OpCode::ERROR), jsonPayload);
+    sendPacket(sock, static_cast<uint8_t>(OpCode::ERROR_RESPONSE), jsonPayload);
 }
