@@ -44,12 +44,17 @@ add_executable(OpenNoteServer
 )
 target_link_libraries(OpenNoteServer PRIVATE opennote_shared ${opennote_sqlite})
 
+add_library(opennote_client_connection STATIC
+    client/ClientConnection.cpp
+    client/LocalBoardCommandHandler.cpp
+)
+target_include_directories(opennote_client_connection PUBLIC client)
+target_link_libraries(opennote_client_connection PUBLIC opennote_shared)
+
 add_executable(OpenNoteClient WIN32
     client/BoardInspector.cpp
-    client/ClientConnection.cpp
     client/ClientImageCache.cpp
     client/ClientRenderer.cpp
-    client/LocalBoardCommandHandler.cpp
     client/OpenNoteClient.cpp
     client/PacketCreation.cpp
     imgui/imgui.cpp
@@ -60,7 +65,7 @@ add_executable(OpenNoteClient WIN32
     imgui/backends/imgui_impl_opengl3.cpp
 )
 target_include_directories(OpenNoteClient PRIVATE imgui imgui/backends third_party)
-target_link_libraries(OpenNoteClient PRIVATE opennote_shared glfw OpenGL::GL ${CMAKE_DL_LIBS})
+target_link_libraries(OpenNoteClient PRIVATE opennote_client_connection glfw OpenGL::GL ${CMAKE_DL_LIBS})
 
 if(WIN32)
     target_sources(opennote_shared PRIVATE shared/LanDiscoveryWindows.cpp)
@@ -77,7 +82,7 @@ if(MINGW)
     target_link_options(OpenNoteClient PRIVATE -municode -static-libgcc -static-libstdc++)
 endif()
 if(MSVC)
-    foreach(target opennote_shared OpenNoteServer OpenNoteClient)
+    foreach(target opennote_shared opennote_client_connection OpenNoteServer OpenNoteClient)
         target_compile_options(${target} PRIVATE /utf-8)
     endforeach()
 endif()
@@ -99,4 +104,10 @@ if(BUILD_TESTING)
         target_compile_options(opennote-discovery-smoke PRIVATE -UNDEBUG)
     endif()
     add_test(NAME discovery-records COMMAND opennote-discovery-smoke)
+
+    add_executable(opennote-lan-connect-smoke tests/lan_connect_smoke.cpp)
+    target_link_libraries(opennote-lan-connect-smoke PRIVATE opennote_client_connection)
+    if(MINGW)
+        target_link_options(opennote-lan-connect-smoke PRIVATE -municode -static-libgcc -static-libstdc++)
+    endif()
 endif()
