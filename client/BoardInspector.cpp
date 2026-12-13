@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstring>
 #include <string>
 
 namespace {
@@ -11,16 +10,6 @@ constexpr float kMinCardSize = 20.0f;
 constexpr float kMaxCardSize = 1000.0f;
 constexpr double kTextEditDelaySeconds = 0.2;
 
-bool startsWith(const std::string& value, const char* prefix) {
-    return value.rfind(prefix, 0) == 0;
-}
-
-std::string trimWhitespace(std::string value) {
-    const size_t first = value.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos) return "";
-    const size_t last = value.find_last_not_of(" \t\r\n");
-    return value.substr(first, last - first + 1);
-}
 } // namespace
 static const Color* themeColorPtr(const BoardTheme& theme, ThemeColor field) {
     switch (field) {
@@ -124,14 +113,6 @@ void BoardInspector::drawColorPicker(const BoardState& board, BoardCommandHandle
         }
     }
 }
-
-// Clears the image source editor when its selected card changes
-void BoardInspector::resetImageSourceEditor() {
-    imageUrlEditCardID = 0;
-    std::memset(imageUrlEditBuffer, 0, sizeof(imageUrlEditBuffer));
-    imageSourceError.clear();
-}
-
 
 void BoardInspector::drawSidebar(const BoardState& board, const ClientImageCache& imageCache, BoardCommandHandler& commandHandler,
                                  const ContextMenuTarget& selection, bool& sidebarOpen) {
@@ -266,53 +247,16 @@ void BoardInspector::drawCardOptions(const BoardState& board, const ClientImageC
         }
     }
 
-    const bool hasEmbeddedImage = startsWith(card.mediaURL, "data:image/");
-    if (imageUrlEditCardID != card.cardID) {
-        imageUrlEditCardID = card.cardID;
-        std::memset(imageUrlEditBuffer, 0, sizeof(imageUrlEditBuffer));
-        if (!hasEmbeddedImage) {
-            snprintf(imageUrlEditBuffer, sizeof(imageUrlEditBuffer), "%s", card.mediaURL.c_str());
-        }
-    }
-
-    if (hasEmbeddedImage) {
-        ImGui::TextUnformatted("Image attached from file");
-    } else {
-        ImGui::TextUnformatted("Image URL or local path:");
-        ImGui::SetNextItemWidth(-1.0f);
-        bool submitted = ImGui::InputText("##imageURL", imageUrlEditBuffer, sizeof(imageUrlEditBuffer),
-                                          ImGuiInputTextFlags_EnterReturnsTrue);
-        bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
-        if (submitted || deactivatedAfterEdit) {
-            const std::string newImageSource = trimWhitespace(imageUrlEditBuffer);
-            if (newImageSource != card.mediaURL) {
-                std::string error;
-                const std::string sharedImageSource = newImageSource.empty()
-                    ? std::string{}
-                    : ClientImageCache::sourceFromDrop(newImageSource, error);
-                if (!error.empty()) {
-                    imageSourceError = error;
-                } else {
-                    imageSourceError.clear();
-                    commandHandler.handle(SetCardImageCommand{card.cardID, sharedImageSource});
-                }
-            }
-        }
-    }
-    if (!imageSourceError.empty()) {
-        ImGui::TextWrapped("%s", imageSourceError.c_str());
-    }
-
+    ImGui::TextWrapped("Drop a local image file onto the card to attach it.");
     if (!card.mediaURL.empty() && ImGui::Button("Remove Image##cardImage")) {
-        std::memset(imageUrlEditBuffer, 0, sizeof(imageUrlEditBuffer));
         commandHandler.handle(SetCardImageCommand{card.cardID, ""});
     }
     if (!card.mediaURL.empty()) {
         const ClientImageCache::Image* image = imageCache.find(card.mediaURL);
-        if (image && image->loading) {
+        if (!CardImage::isEmbedded(card.mediaURL) || (image && image->failed)) {
+            ImGui::TextUnformatted("Image unavailable");
+        } else if (!image || image->loading) {
             ImGui::TextUnformatted("Loading image...");
-        } else if (image && image->failed) {
-            ImGui::TextUnformatted("Image could not be loaded.");
         }
     }
     ImGui::Separator();

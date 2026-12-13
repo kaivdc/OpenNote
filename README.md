@@ -11,7 +11,7 @@ Derek Colie
 - Create, join, refresh, and delete boards from the board selection screen
 - View a board's name, ID, creation date, and most recent edit date
 - Create, move, resize, edit, and delete cards
-- Add an image to a card using an image URL or a dropped image file
+- Drop a local image file onto a card to share it with other participants
 - Create and edit connectors between cards
 - Change the board theme and save a board with its current name or a new name
 - Select and delete multiple cards and connectors
@@ -34,7 +34,7 @@ On Ubuntu or WSL, run this from the project directory to install the build tools
 ```sh
 ./install-dependencies.sh
 ```
-The project includes Dear ImGui source files under `imgui/` and `stb_image.h` under `third_party/`. The JSON library, GLFW, OpenGL, SQLite, OpenSSL, and `curl` are system dependencies. `curl` is only needed by the client when it loads an image from an HTTP or HTTPS URL.
+The project includes Dear ImGui source files under `imgui/` and `stb_image.h` under `third_party/`. The JSON library, GLFW, OpenGL, SQLite, and OpenSSL are system dependencies.
 
 The Makefile also has a macOS build path. That path requires a C++20 compiler, Make, GLFW, OpenSSL, SQLite, and nlohmann/json to be installed. Windows-native builds are not set up; use WSL for the current Linux build.
 
@@ -93,7 +93,7 @@ Every board snapshot includes a board ID and revision. Accepted board updates in
 | --- | --- | --- |
 | `0x00` | `HEARTBEAT` | Client heartbeat |
 | `0x02` | `MOVE_CARD` | Change card position, size, or draw order |
-| `0x03` | `EDIT_CARD_CONTENT` | Change card text, image URL, or color |
+| `0x03` | `EDIT_CARD_CONTENT` | Change card text, embedded image, or color |
 | `0x04` | `CREATE_CARD` | Create a card; server assigns its ID |
 | `0x05` | `DELETE_CARD` | Delete a card and its attached connectors |
 | `0x06` | `CREATE_CONNECTOR` | Connect two cards |
@@ -118,7 +118,7 @@ Examples of JSON payloads:
 ```json
 {"x":100,"y":120,"text":"Example card"}
 ```
-This is a `CREATE_CARD` request. The server returns the created card with its assigned `cardID` and full state. Card positions use `x` and `y`; these values are the card center coordinates. Card image sources (local path or url) use the field name `mediaURL`.
+This is a `CREATE_CARD` request. The server returns the created card with its assigned `cardID` and full state. Card positions are measured from the card center. The `mediaURL` field accepts an encoded image data URL or an empty string to clear an attachment.
 ```json
 {"boardID":1}
 ```
@@ -144,7 +144,7 @@ This is an `ERROR` payload. The opcode is `0xFF`. error codes and messages expla
 
 ## Testing
 
-Build with `make`, then start the server and client using the commands above. Test board selection and saving, card and connector operations, image file and URL uploads, and restoring a board after a server restart. Most test cases can be easily conducted through the use of the context menu (right click on background, card, or connector), or keyboard shortcuts.
+Build with `make`, then start the server and client using the commands above. Test board selection and saving, card and connector operations, image file attachments, and restoring a board after a server restart. Most test cases can be easily conducted through the use of the context menu (right click on background, card, or connector), or keyboard shortcuts.
 
 Run the protocol test script after building with `python3 tests/protocol_runner.py`. It starts the server with a fresh database in a separate temporary folder. It saves test results, server console output, and the timestamped server log in that folder. Test results are produced by the script and are separate from server output. Use `--server`, `--port`, or `--output-dir` to set the server program, port, or output folder. IMPORTANT NOTE: This test script was written with the support of an AI chatbot ChatGPT unfortunately (Due to time crunch, my hand was forced). This test script was not fully generated, and the chatbot only served a supplemental role.
 
@@ -173,7 +173,7 @@ Run the protocol test script after building with `python3 tests/protocol_runner.
 - The current client is a desktop GUI and needs a working GLFW/OpenGL display.
 - Application does not function on windows.
 - Authentication packets were removed due to complexity/times sake for P2.
-- Image files and downloaded images are limited to 6 MiB and 64 × 1024 × 1024 pixels. HTTP and HTTPS image URL loading requires `curl` on each client machine that loads the image.
+- Embedded card images are limited to 6 MiB and 64 × 1024 × 1024 pixels. Old URL and path attachments show an unavailable placeholder.
 - Each card supports up to 4096 bytes of text.
 - A complete board snapshot and each packet can be up to 10 MiB. A change that would make a board exceed the snapshot limit is rejected.
 - The server accepts up to 16 client connections at a time.

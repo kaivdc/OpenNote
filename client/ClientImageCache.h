@@ -2,6 +2,7 @@
 #define CLIENT_IMAGE_CACHE_H
 
 #include "BoardStructs.h"
+#include "CardImage.h"
 
 #ifdef __APPLE__
 #include <OpenGL/gl.h>
@@ -11,7 +12,6 @@
 #include <future>
 #include <string>
 #include <unordered_map>
-#include <vector>
 
 // Owns decoded image data and GPU textures used by card rendering.
 class ClientImageCache {
@@ -33,29 +33,26 @@ public:
     int uploadIconWidth() const { return uploadIconWidth_; }
     int uploadIconHeight() const { return uploadIconHeight_; }
 
-    // URLs and data URLs pass through. Local files are validated and embedded
-    // so the resulting card source does not depend on a machine-specific path.
+    // Reads only a file selected by the local user.
     static std::string sourceFromDrop(const std::string& source, std::string& error);
 
 private:
     struct LoadResult {
         std::string source;
-        int width = 0;
-        int height = 0;
-        std::vector<unsigned char> pixels;
+        CardImage::DecodedImage image;
         std::string error;
     };
 
     std::unordered_map<std::string, Image> images_;
-    std::vector<std::future<LoadResult>> loadTasks_;
+    std::future<LoadResult> loadTask_;
+    std::size_t cachedTextureBytes_ = 0;
     GLuint uploadIconTexture_ = 0;
     int uploadIconWidth_ = 0;
     int uploadIconHeight_ = 0;
 
-    void scheduleLoad(const std::string& source);
-    void processLoadTasks();
+    void scheduleLoad(std::string source);
+    void processLoadTask();
     GLuint createTexture(const unsigned char* pixels, int width, int height);
-    static LoadResult loadImageSource(const std::string& source);
 };
 
 #endif

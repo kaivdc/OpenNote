@@ -17,26 +17,27 @@ ifeq ($(UNAME_S),Darwin)
     BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
     ifneq ($(BREW_PREFIX),)
         CXXFLAGS       += -I$(BREW_PREFIX)/include -I$(BREW_PREFIX)/opt/openssl@3/include -I$(BREW_PREFIX)/opt/nlohmann-json/include
-        SERVER_LDFLAGS += -L$(BREW_PREFIX)/opt/openssl@3/lib -lcrypto
-        CLIENT_LDFLAGS += -L$(BREW_PREFIX)/lib -L$(BREW_PREFIX)/opt/openssl@3/lib -lcrypto
+        SERVER_LDFLAGS += -L$(BREW_PREFIX)/opt/openssl@3/lib -lssl -lcrypto
+        CLIENT_LDFLAGS += -L$(BREW_PREFIX)/lib -L$(BREW_PREFIX)/opt/openssl@3/lib -lssl -lcrypto
     endif
     # OpenGL is deprecated
     CXXFLAGS       += -DGL_SILENCE_DEPRECATION
     CLIENT_LDFLAGS += -lglfw -framework OpenGL -framework Cocoa -framework IOKit -framework CoreVideo
 else ifeq ($(UNAME_S),Linux)
     # Linux & WSL
-    SERVER_LDFLAGS += -lcrypto
-    CLIENT_LDFLAGS += -lglfw -lGL -ldl -lcrypto
+    SERVER_LDFLAGS += -lssl -lcrypto
+    CLIENT_LDFLAGS += -lglfw -lGL -ldl -lssl -lcrypto
 # Default to linux make so we can expand if we choose to add windows while keeping linux defined above
 else
-    SERVER_LDFLAGS += -lcrypto
-    CLIENT_LDFLAGS += -lglfw -lGL -ldl -lcrypto
+    SERVER_LDFLAGS += -lssl -lcrypto
+    CLIENT_LDFLAGS += -lglfw -lGL -ldl -lssl -lcrypto
 endif
 
 # ImGui source files
 IMGUI_SRCS = imgui/imgui.cpp imgui/imgui_draw.cpp imgui/imgui_tables.cpp imgui/imgui_widgets.cpp \
              imgui/backends/imgui_impl_glfw.cpp imgui/backends/imgui_impl_opengl3.cpp
 IMGUI_OBJS = $(IMGUI_SRCS:.cpp=.o)
+SHARED_OBJS = shared/CardImage.o
 
 SERVER_OBJS = server/OpenNoteServer.o server/ServerBoardCommandProcessor.o server/BoardDatabase.o server/ServerLogging.o
 CLIENT_OBJS = client/OpenNoteClient.o client/ClientRenderer.o client/BoardInspector.o client/ClientImageCache.o \
@@ -44,24 +45,31 @@ CLIENT_OBJS = client/OpenNoteClient.o client/ClientRenderer.o client/BoardInspec
 
 all: OpenNoteServer OpenNoteClient
 
+.PHONY: all clean
+
 # Build the Server exe
-OpenNoteServer: $(SERVER_OBJS)
-	$(CXX) $(CXXFLAGS) -o OpenNoteServer $(SERVER_OBJS) $(SERVER_LDFLAGS)
+OpenNoteServer: $(SERVER_OBJS) $(SHARED_OBJS)
+	$(CXX) $(CXXFLAGS) -o OpenNoteServer $(SERVER_OBJS) $(SHARED_OBJS) $(SERVER_LDFLAGS)
 
 # Build the client exe (client, renderer, and ImGui)
-OpenNoteClient: $(CLIENT_OBJS) $(IMGUI_OBJS)
-	$(CXX) $(CXXFLAGS) -o OpenNoteClient $(CLIENT_OBJS) $(IMGUI_OBJS) $(CLIENT_LDFLAGS)
+OpenNoteClient: $(CLIENT_OBJS) $(IMGUI_OBJS) $(SHARED_OBJS)
+	$(CXX) $(CXXFLAGS) -o OpenNoteClient $(CLIENT_OBJS) $(IMGUI_OBJS) $(SHARED_OBJS) $(CLIENT_LDFLAGS)
 
 $(CLIENT_OBJS): shared/BoardStructs.h shared/ClientSettings.h client/BoardCommands.h client/BoardUIState.h \
                 client/BoardInspector.h client/ClientImageCache.h client/ClientRenderer.h client/ColorPicker.h \
                 client/LocalBoardCommandHandler.h client/PacketCreation.h
 $(SERVER_OBJS): shared/BoardStructs.h shared/ClientSettings.h server/ServerBoardCommandProcessor.h \
                 server/BoardDatabase.h server/ServerLogging.h
+$(CLIENT_OBJS) $(SERVER_OBJS): shared/CardImage.h
+shared/CardImage.o: shared/CardImage.h third_party/stb_image.h
 
 client/%.o: client/%.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 server/%.o: server/%.cpp
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+shared/%.o: shared/%.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 # imgui core
@@ -73,4 +81,4 @@ imgui/backends/%.o: imgui/backends/%.cpp
 
  # clean
 clean:
-	rm -f OpenNoteServer OpenNoteClient *.o client/*.o server/*.o imgui/*.o imgui/backends/*.o core
+	rm -f OpenNoteServer OpenNoteClient *.o client/*.o server/*.o shared/*.o imgui/*.o imgui/backends/*.o core

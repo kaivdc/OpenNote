@@ -1,4 +1,5 @@
 #include "ServerBoardCommandProcessor.h"
+#include "CardImage.h"
 
 #include <algorithm>
 #include <cmath>
@@ -137,6 +138,10 @@ ServerBoardCommandResult createCard(BoardState& board, const json& jsonParsed) {
             return commandError(400, "Card mediaURL must be a string.");
         }
         mediaURL = jsonParsed[mediaURLField].get<string>();
+        string error;
+        if (!mediaURL.empty() && !CardImage::decodeEmbedded(mediaURL, error).pixels) {
+            return commandError(400, error);
+        }
     }
 
     Card* newCard = board.createCardAt(x, y, cardText, cardColor, cardWidth, cardHeight);
@@ -226,7 +231,12 @@ ServerBoardCommandResult editCard(BoardState& board, const json& jsonParsed) {
         if (!jsonParsed[mediaURLField].is_string()) {
             return commandError(400, "Card media URL must be a string.");
         }
-        updatedCard.mediaURL = jsonParsed[mediaURLField].get<string>();
+        const auto& media = jsonParsed[mediaURLField].get_ref<const string&>();
+        string error;
+        if (media != updatedCard.mediaURL && !media.empty() && !CardImage::decodeEmbedded(media, error).pixels) {
+            return commandError(400, error);
+        }
+        updatedCard.mediaURL = media;
         cardChanged = true;
     }
 

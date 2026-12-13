@@ -18,7 +18,6 @@ public:
     // Keeps a rejected text draft and displays the latest server version
     void markTextConflict(uint32_t cardID, const std::string& serverText, uint64_t textRevision);
     void applyTheme(const BoardTheme& theme);
-    void resetImageSourceEditor();
 
     BoardTheme displayTheme(const BoardState& board) const;
     Color displayCardColor(const Card& card) const;
@@ -46,9 +45,6 @@ private:
     ImVec4 pendingColor = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
     bool colorPickerRequested = false;
     bool colorPopupWasOpen = false;
-    uint32_t imageUrlEditCardID = 0;
-    char imageUrlEditBuffer[2048] = {};
-    std::string imageSourceError;
     uint32_t textEditCardID = 0;
     std::unordered_map<uint32_t, TextEditState> textEdits;
 

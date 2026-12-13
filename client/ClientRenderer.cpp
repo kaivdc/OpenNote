@@ -291,7 +291,6 @@ void ClientRenderer::clearSelection() {
     dropPreviewCardID = 0;
     droppedPaths.clear();
     pendingChangePreviews.clear();
-    inspector.resetImageSourceEditor();
 }
 
 // Shows an error from the server in the client window
@@ -725,7 +724,6 @@ void ClientRenderer::processDroppedFiles(const BoardState& board, BoardCommandHa
 
         commandHandler.handle(SetCardImageCommand{cardIt->second.cardID, imageSource});
         dropPreviewCardID = cardIt->second.cardID;
-        inspector.resetImageSourceEditor();
         return;
     }
 }
@@ -1825,6 +1823,12 @@ void ClientRenderer::drawCards(ImDrawList* draw_list, const BoardState& board, I
                 drawImageTexture(draw_list, image->texture, imageMin, imageMax);
                 draw_list->PopClipRect();
             }
+        } else if (!card.mediaURL.empty() &&
+                   (!CardImage::isEmbedded(card.mediaURL) || (image && image->failed))) {
+            draw_list->PushClipRect(cardMin, cardMax, true);
+            const ImVec2 hint(cardMin.x + 8.0f, cardMax.y - ImGui::GetTextLineHeight() - 6.0f);
+            draw_list->AddText(hint, IM_COL32(240, 240, 240, 255), "Image unavailable");
+            draw_list->PopClipRect();
         }
 
         // Draws the client highlight color or the active image drop outline
